@@ -132,7 +132,7 @@ pub fn learn(
         if stop.load(Ordering::Relaxed) || s.limit.is_some_and(|l| bytes >= l) {
             break;
         }
-        let (id, text) = item.map_err(|e| e.to_string())?;
+        let (id, text, _) = item.map_err(|e| e.to_string())?;
         let evicted = {
             let mut m = lock();
             m.learn_bulk(&text);

@@ -98,8 +98,9 @@ crates/
     src/store.rs      foundations on disk (origin.txt, specs.txt)
     src/mindstore.rs  the mind on disk: mind/current.txt names gen-NNNNNN/ with
                       <arena>.arena + manifest.txt (BLAKE3 per page); atomic save
-    src/bench.rs      `bench`: splits by work; trained, frozen, cold (coded and decoded),
-                      plain PPM vs compressors, on held-out text with a fingerprint
+    src/bench.rs      `bench`: splits by work; frozen-global, prequential, cold (coded and
+                      decoded), plain PPM vs compressors (cold and conditional), on
+                      held-out text with a fingerprint
     src/learn.rs      `learn`: the saved mind reads the training works (resumable)
     src/ppm.rs        the plain PPM baseline of `bench` (council 21)
     src/talk.rs       the text of a prediction: probabilities, continuation, copy indicator

@@ -47,13 +47,20 @@ about 29 s (3 s in 0.9.6: exclusion); being optimized.
 split by BLAKE3 of its path, modulo 10: 0–1 **test** (sealed, opened only with
 `--unseal yes`, by the author), 2 **validation**, 3–9 **training**. It prints:
 
-- `monade`: bits per character on the held-out text after training (prequential: it learns
-  while it reads);
-- `monade fro.`: the same trained mind, learning nothing while it reads;
+- `monade frozen-global`: every held-out work measured by the same trained mind, untouched
+  (learning nothing; each work starts from the trained mind; before 0.9.8 the row `monade fro.`
+  measured each work after the mind had read the earlier ones);
+- `monade prequential` (before 0.9.8: `monade`): the trained mind reads the held-out works in
+  order and learns while it reads; the history of the units goes on across works;
 - `monade cold`: a new mind on the held-out text only — the fair match for compressors;
   real bytes from the range coder, decoded back by another new mind;
 - `plain PPM`: the same units and contexts without scores, limits or sleep (baseline);
-- `gzip -9` (always), `xz -9e`, `zstd -19`, `PPMd (7-Zip)` when installed.
+- `gzip -9` (always), `xz -9e`, `zstd -19`, `PPMd (7-Zip)` when installed;
+- `PPMd conditional`, `xz conditional`: the compressor sees the training text the mind learned:
+  (training + held-out) − training, per held-out character — the fair match for the trained rows.
+
+Invalid UTF-8 is replaced by U+FFFD and counted (the report says how many: 0 on a clean
+corpus); the held-out works are joined as they are, the same bytes for every cold row.
 
 On Windows, install 7-Zip (<https://www.7-zip.org>) for PPMd; `xz` and `zstd` are found
 if on `PATH`. The held-out text has a fingerprint: same fingerprint, same bytes, comparable

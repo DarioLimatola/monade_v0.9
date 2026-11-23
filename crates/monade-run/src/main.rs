@@ -69,8 +69,14 @@ USAGE
            (the sealed test split: only the author opens it); sleeps every K
            thousand characters of training if given; trains on at most MB megabytes;
            --near D uses the nearest context within D bits of Hamming (default 0: off);
-           xz, zstd and PPMd (7-Zip) are measured too when installed; the cold row
-           is real bytes, decoded back; plain PPM is the baseline without scores;
+           rows: monade frozen-global (every held-out work measured by the same trained
+           mind, untouched), monade prequential (the trained mind reads the works in
+           order, learning; history goes on across works), monade cold (a new mind on
+           the held-out text: real bytes, decoded back), plain PPM (the baseline without
+           scores), gzip; xz, zstd and PPMd (7-Zip) when installed; PPMd conditional and
+           xz conditional (training <= 64 MiB): (training + held-out) - training, the
+           compressor sees the training text the mind learned (PPMd memory = the table,
+           at most 4095 MB); invalid UTF-8 is replaced by U+FFFD and counted;
            --memory GB: table of the trained mind (default 3);
            --held MB: size of the held-out text measured (default 16), fixed order,
            with a fingerprint (same fingerprint = same bytes = comparable numbers);

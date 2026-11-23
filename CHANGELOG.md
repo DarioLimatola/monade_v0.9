@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.8 — (in progress)
+
+- **bench, frozen-global (F-01):** the row `monade fro.` measured each held-out work after the
+  mind had read the earlier ones; now `monade frozen-global` measures every held-out work with
+  the same trained mind, untouched, before any is read (dev bench: 2.052 → 2.269). `monade` is
+  renamed `monade prequential` (unchanged); the report states the history policy at work
+  boundaries (frozen-global: each work from the trained mind; prequential: history goes on).
+- **bench, conditional baselines (F-07):** `PPMd conditional` (7-Zip, order 32, memory = the
+  table, at most 4095 MB, from standard input) and `xz conditional` (training ≤ 64 MiB):
+  (training + held-out) − training, on the training works the mind learned (`--limit` kept).
+- **bench, text policy (F-09):** invalid UTF-8 is replaced by U+FFFD and counted; the counts
+  are printed (training, held-out); the joined held-out text is documented.
+- **bench, memory line:** table of the trained mind, cold minds, peak RSS (Linux `VmHWM`;
+  "not measured" elsewhere).
+
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint
