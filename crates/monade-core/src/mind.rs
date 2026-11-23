@@ -36,6 +36,8 @@ use crate::atom::{input_gates, route, CharClass, Tensor8};
 use crate::coder::{Decoder, Encoder, Fenwick};
 use crate::mix::{cost_q16, fixed_map, mix64, FixedMap};
 use crate::scars::Scars;
+use crate::score::Score;
+use crate::see::See;
 pub use crate::spelling::Spelling;
 use crate::spelling::{Measure, Sink, Writing, SYMS};
 use crate::table::Table;
@@ -48,6 +50,8 @@ pub const MAX_ORDER: usize = 8;
 pub const SLOTS: usize = 8;
 /// Longest unit, in characters.
 pub const MAX_UNIT: usize = 8;
+/// The largest context whose units are excluded after an escape (0.9.7, measured).
+pub const EXCLUDE_MAX: u64 = 256;
 /// Known long contexts kept per last unit, for the nearest-context search.
 const NEAR_RING: usize = 8;
 /// Default largest Hamming distance (of 64 bits) for a nearest context to be used:
@@ -203,6 +207,7 @@ pub struct Mind {
     life: Reading,
     near_max: u32,
     cumulative: Fenwick,
+    see: See,
 }
 
 /// The table of a new mind made with [`Mind::new`]: 4 MB (tests, small texts).
@@ -289,6 +294,7 @@ impl Mind {
             life: Reading::default(),
             near_max: NEAR_DEFAULT,
             cumulative: Fenwick::new(),
+            see: See::new(),
         }
     }
 
@@ -362,19 +368,20 @@ impl Mind {
             }
             let mut excluded: Vec<u32> = Vec::new();
             let mut done = false;
-            for &(_, key) in &chain {
+            for &(order, key) in &chain {
                 let Some((t, d)) = self.contexts.totals(key, &excluded) else {
                     continue;
                 };
                 if d == 0 {
                     continue;
                 }
+                let e = self.see.escape(order, d, t);
                 if let Some((_, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
-                    r.cost_q16 += cost_q16(c, t + d);
+                    r.cost_q16 += cost_q16(c, t + e);
                     done = true;
                     break;
                 }
-                r.cost_q16 += cost_q16(d, t + d);
+                r.cost_q16 += cost_q16(e, t + e);
                 self.exclude(key, &mut excluded);
             }
             if !done {
@@ -443,17 +450,24 @@ impl Mind {
             .find_map(|&(_, key)| self.contexts.best(key).map(|id| (key, id)))
     }
 
-    /// After an escape, the units of a small context join the excluded ones (exclusion as in
-    /// PPM); a branched context adds none (still a valid code, and its thousands of units
-    /// would make every later step slow).
+    /// After an escape, the units of the context join the excluded ones (exclusion as in PPM),
+    /// unless the context holds more than [`EXCLUDE_MAX`] units (measured: excluding the very
+    /// large low-order contexts costs time and gains nothing). `excluded` stays sorted.
     fn exclude(&self, key: u64, excluded: &mut Vec<u32>) {
-        if let Some(l) = self.contexts.leaf_links(key) {
-            for (lid, _) in l.links() {
-                if !excluded.contains(&lid) {
-                    excluded.push(lid);
-                }
+        if self
+            .contexts
+            .totals(key, &[])
+            .is_none_or(|(_, d)| d > EXCLUDE_MAX)
+        {
+            return;
+        }
+        let before = excluded.len();
+        for (lid, _) in self.contexts.all_links(key) {
+            if excluded[..before].binary_search(&lid).is_err() {
+                excluded.push(lid);
             }
         }
+        excluded.sort_unstable();
     }
 
     /// The dictionary without the excluded units: total count and number of units.
@@ -493,19 +507,22 @@ impl Mind {
         }
         let mut excluded: Vec<u32> = Vec::new();
         let mut found = false;
-        for &(_, key) in &chain {
+        for &(order, key) in &chain {
             let Some((t, d)) = self.contexts.totals(key, &excluded) else {
                 continue;
             };
             if d == 0 {
                 continue;
             }
+            let e = self.see.escape(order, d, t);
             if let Some((low, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
-                sink.event(low, c, t + d);
+                sink.event(low, c, t + e);
+                self.see.update(order, d, t, false);
                 found = true;
                 break;
             }
-            sink.event(t, d, t + d);
+            sink.event(t, e, t + e);
+            self.see.update(order, d, t, true);
             self.exclude(key, &mut excluded);
         }
         if !found {
@@ -539,21 +556,24 @@ impl Mind {
         let first = self.first_choice(&chain);
         let mut excluded: Vec<u32> = Vec::new();
         let mut id = None;
-        for &(_, key) in &chain {
+        for &(order, key) in &chain {
             let Some((t, d)) = self.contexts.totals(key, &excluded) else {
                 continue;
             };
             if d == 0 {
                 continue;
             }
-            let x = dec.target(t + d);
+            let e = self.see.escape(order, d, t);
+            let x = dec.target(t + e);
             if x < t {
                 let (lid, low, c) = self.contexts.seek(key, x, &excluded).ok_or_else(corrupt)?;
-                dec.consume(low, c, t + d);
+                dec.consume(low, c, t + e);
+                self.see.update(order, d, t, false);
                 id = Some(lid);
                 break;
             }
-            dec.consume(t, d, t + d);
+            dec.consume(t, e, t + e);
+            self.see.update(order, d, t, true);
             self.exclude(key, &mut excluded);
         }
         let unit = match id {
@@ -618,19 +638,37 @@ impl Mind {
         }
         // Decision 2C: no penalty on the counts; each context counts its own errors (table).
         let _ = first;
+        let init = self.inherited(id);
         for &(order, key) in chain {
             if order < 0 {
                 continue;
             }
             let scars = &self.scars;
             self.contexts
-                .observe(key, id, &|k, u| scars.has(k ^ unit_vector(u)));
+                .observe_inherit(key, id, init, &|k, u| scars.has(k ^ unit_vector(u)));
         }
         self.remember_near();
         self.history.push(id);
         if self.history.len() > MAX_ORDER {
             self.history.remove(0);
         }
+    }
+
+    /// Information inheritance (0.9.7): the first link of a new context starts from the
+    /// probability of its unit in the dictionary (order 0), with the initial frequency of PPMd
+    /// (D. Shkarin): a frequent unit enters a new context already strong. Read and bulk
+    /// learning compute it at the same moment, so they still give the same mind.
+    fn inherited(&self, id: u32) -> Score {
+        let cf = u64::from(self.counts[id as usize]).saturating_sub(1);
+        let s0 = (self.total + self.units.len() as u64)
+            .saturating_sub(cf)
+            .max(1);
+        let v = if 2 * cf <= s0 {
+            u64::from(5 * cf > s0)
+        } else {
+            (2 * cf + 3 * s0 - 1) / (2 * s0)
+        };
+        Score::new((2 + v).min(125) as u8)
     }
 
     /// The history of a prompt (units unknown to the mind break nothing: their contexts are empty).
@@ -666,17 +704,18 @@ impl Mind {
     fn probability_q32(&self, chain: &[(i8, u64)], id: u32) -> u64 {
         let mut p: u128 = 1 << 32;
         let mut excluded: Vec<u32> = Vec::new();
-        for &(_, key) in chain {
+        for &(order, key) in chain {
             let Some((t, d)) = self.contexts.totals(key, &excluded) else {
                 continue;
             };
             if d == 0 {
                 continue;
             }
+            let e = self.see.escape(order, d, t);
             if let Some((_, c)) = self.contexts.locate(key, id, &excluded) {
-                return (p * u128::from(c) / u128::from(t + d)) as u64;
+                return (p * u128::from(c) / u128::from(t + e)) as u64;
             }
-            p = p * u128::from(d) / u128::from(t + d);
+            p = p * u128::from(e) / u128::from(t + e);
             self.exclude(key, &mut excluded);
         }
         let (t, d) = self.dictionary(&excluded);
@@ -783,8 +822,8 @@ impl Mind {
     /// one per partition. For large corpora.
     pub fn learn_bulk(&mut self, text: &str) -> Reading {
         let mut r = Reading::default();
-        let mut obs: Vec<(u64, u32)> = Vec::with_capacity(1 << 22);
-        let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32)>| {
+        let mut obs: Vec<(u64, u32, Score)> = Vec::with_capacity(1 << 22);
+        let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32, Score)>| {
             let scars = &m.scars;
             let none = scars.marked() == 0;
             m.contexts
@@ -814,9 +853,10 @@ impl Mind {
                 self.total += 1;
             }
             let top = self.history.len().min(MAX_ORDER);
+            let init = self.inherited(id);
             for order in (1..=top).rev() {
                 let key = context_key(&self.history, order);
-                obs.push((key, id));
+                obs.push((key, id, init));
             }
             self.remember_near();
             self.history.push(id);
@@ -879,8 +919,9 @@ impl Mind {
     }
 
     /// The names of the arenas, in the order they are written and read.
-    pub const ARENAS: [&'static str; 6] =
-        ["units", "contexts", "near", "spelling", "scars", "state"];
+    pub const ARENAS: [&'static str; 7] = [
+        "units", "contexts", "near", "spelling", "scars", "state", "see",
+    ];
 
     /// Writes one arena (canonical: the same mind gives the same bytes).
     pub fn write_arena(&self, name: &str, w: &mut dyn Write) -> io::Result<()> {
@@ -939,6 +980,12 @@ impl Mind {
                 }
                 for &h in &self.history {
                     w.write_all(&h.to_le_bytes())?;
+                }
+            }
+            "see" => {
+                for &(e, n) in self.see.cells() {
+                    w.write_all(&e.to_le_bytes())?;
+                    w.write_all(&n.to_le_bytes())?;
                 }
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown arena")),
@@ -1023,6 +1070,15 @@ impl Mind {
                 for _ in 0..n[6].min(MAX_ORDER as u64) {
                     self.history.push(rd.u32().ok_or_else(bad)?);
                 }
+            }
+            "see" => {
+                let mut cells = Vec::with_capacity(crate::see::CELLS);
+                for _ in 0..crate::see::CELLS {
+                    let e = rd.u32().ok_or_else(bad)?;
+                    let n = rd.u32().ok_or_else(bad)?;
+                    cells.push((e, n));
+                }
+                self.see = See::from_cells(cells).ok_or_else(bad)?;
             }
             _ => return Err(MindError(format!("unknown arena {name}"))),
         }
