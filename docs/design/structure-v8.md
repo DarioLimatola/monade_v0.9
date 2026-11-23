@@ -1,5 +1,7 @@
 # Monade — structure, version 8 (2026-11-21)
 
+> Extended by council 24 (0.9.7): `constitution.md` (three layers, scores, protection, self-test) and `grammar.md` (8 recursive rules, planes, Logos rules). The start document `claude/monade_v0.8.md` named below is kept in this repository as `docs/history/monade_v0.8.md`.
+
 **Status.**
 - Redesign of the foundations of the engine, decided on 2026-11-21. The v0700 branch was rejected and removed.
 - **This document replaces sections 5 (The Monade), 7 (Memory) and 8 (Engine and learning) of `claude/monade-structure-v6.md`**, and amends section 6 (computation levels). Every other section of v6 (principles, vocabulary of point 0, specifications, generated space, language direction, parliament, inputs and library, verification, Specchio, worlds) stays valid unless contradicted here.

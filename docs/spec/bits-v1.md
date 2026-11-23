@@ -21,7 +21,15 @@ reads lane `k` and lane `quantity`. Metadata: 1 byte score.
 ## Score (1 byte, unsigned)
 
 255 foundational (only the author) · 2–254 strength · 1 to delete · 0 deleted (void).
-Learning: +1 up to 254, −1 down to 1; sleep −1, 1 → 0. A new link starts at 2.
+(Council 24, Decided: the foundations move into the specifications and 255 is no longer used;
+see `docs/design/constitution.md`. Nothing in the code sets 255.)
+
+Learning: the unit that came +1 in every context of the chain; a link at 254 that is rewarded
+first halves every score of its record (`1 + (s − 1) / 2`). A wrong first choice adds one error
+to its context (decision 2C), never −1 to a score. Sleep −1, 1 → 0. A new link starts at 2;
+the first link of a new context starts at `2 + v` (at most 125), `v` from the order-0 count of
+its unit with the initial frequency of PPMd (information inheritance, 0.9.7,
+`Mind::inherited`). The count of a link in a prediction is `max(score − 1, 1)`.
 
 ## Word (r = 1), read by its first 3 bits
 
@@ -42,6 +50,8 @@ byte 0 1 2                 | 3        | 4 5 6 7
 Address = 8 octal digits `d0 … d7`; digit `dk` = bits `21-3k … 23-3k` of the 24-bit
 number; `d0` = recursion (1). Metadata: 64 bits, byte `k` = score of digit `dk`
 (0.8.0 uses byte 0 only).
+Council 24 (Proposed, not built): the 8 bytes of metadata become score, confidence, errors,
+age, use, cost, provenance, flags; see `docs/design/constitution.md`.
 
 Reserved zone: `d1 = 0` and `d2 = 0`; `d3` chooses the system dimension:
 
@@ -55,6 +65,10 @@ Reserved zone: `d1 = 0` and `d2 = 0`; `d3` chooses the system dimension:
 | 5 | scores and metadata | — |
 | 6 | order and time | — |
 | 7 | reserved for the author | — |
+
+Council 24 (Proposed): `d3 = 0` has 8 channels (0 text, 1 self-perception, 2–6 worlds,
+7 the constitution, read only); `d3 = 7` is the dialogue with the author (proposals,
+append-only). See `docs/design/constitution.md`.
 
 Logos operators: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE · 5 MATCH · 6 AND · 7 CALL.
 
@@ -73,10 +87,14 @@ Logos operators: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE · 5 MATCH · 6
 | input 'a', position 0, function 0 | `20 00 00 00 61 00 00 00` |
 | Logos AND, argument 3, value 0xFF (address 0x201000) | `20 10 00 C3 FF 00 00 00` |
 
-## The mind on disk (0.8.0)
+## The mind on disk (0.9.7)
 
-`mind/manifest.txt`: a header line, then for each arena `arena NAME BYTES` followed by
-one `page HASH` line per 4096 bytes (BLAKE3, hex). Arenas (`NAME.arena`, little-endian):
+The mind folder (`mind\` by default) holds `current.txt`, naming the generation folder
+`gen-NNNNNN` in use. A generation holds `manifest.txt` and one `NAME.arena` per arena.
+`manifest.txt`: the header line `monade mind 0.8 · arenas with BLAKE3 per page of 4096 bytes`,
+then for each arena `arena NAME BYTES` followed by one `page HASH` line per 4096 bytes
+(BLAKE3, hex). Arenas, in the order of `Mind::ARENAS` (`units`, `contexts`, `near`,
+`spelling`, `scars`, `state`, `see`), little-endian:
 
 - `units`: per unit, count u32, length u8, UTF-8 bytes;
 - `contexts` (0.9.6): records per partition (u64); then for each of the 8 partitions: records
@@ -86,23 +104,43 @@ one `page HASH` line per 4096 bytes (BLAKE3, hex). Arenas (`NAME.arena`, little-
   distinct units u32 | strongest unit u32 << 32); 1 word (bits 0–7 links of a leaf, 8–15 errors,
   16 node, 17 head). The child `d` of a node of key `k` has key `mix64(k ^ (d+1)·φ)` with the
   partition bits of `k`; the digit of a unit at depth `L` is `(mix64(id ^ 0xa5a55a5ac3c33c3c) >> 3L) & 7`.
-- The mind folder: `current.txt` names the generation folder `gen-NNNNNN` holding the arenas
-  and the manifest.
 - `near`: per last unit, id u32, n u8, n × (context key u64, sketch u64);
 - `spelling`: 258 × 257 counts u32 (order 1 by previous byte or start, then order 0);
 - `scars`: marked u64, then two generations of words u64;
 - `state`: sleeps, characters, units, novel, hits, cost Q16, history length (u64 each),
-  then the history (u32 each).
+  then the history (u32 each, at most 8);
+- `see` (0.9.7, `see.rs`): 576 cells = 9 orders (0–8; the nearest context, −1, counts as 0)
+  × 8 classes of distinct units (1–7, 8 or more) × 8 classes of total (powers of two: 1, 2–3,
+  … , 128 or more); cell index
+  `(order · 8 + distinct class) · 8 + total class`. Each cell is two u32: escapes, trials, both
+  counted by 2 per visit (halved when trials pass 1024); a valid cell has `1 ≤ escapes < trials`.
 
-Written beside (`.tmp`) and renamed, manifest last. The manifest may hold one more arena,
-`learned`: the ids of the training works the mind has read, one per line (saved with the
-mind, so the two never disagree).
+The manifest may hold one more arena, `learned`: the ids of the training works the mind has
+read, one per line (saved with the mind, so the two never disagree).
+
+Save: a new generation folder is written whole (each file beside its name as `.tmp`, renamed
+when all are complete, manifest last); then `current.txt` is replaced by one rename and the old
+generation removed. Load: every arena of `Mind::ARENAS` must be in the manifest, with its size
+and the hash of every page; a mind without `see` (saved by 0.9.6 or earlier) is refused.
 
 ## Coded text (`Mind::encode`)
 
 8 bytes: number of units (u64 LE); then the bytes of a 64-bit carry-less range coder
 (Subbotin; `TOP = 2^56`, `BOT = 2^48`, 8 bytes of flush). Every prediction is an
-interval of integer counts: in a context, the links in slot order with count
-`max(score − 1, 1)`, then the escape with width = number of links; the dictionary in id
-order (Fenwick tree), then the escape; spelling by bytes (order 1, order 0, uniform
-over 257 with 256 = end of unit). Only a mind in the same state decodes the bytes.
+interval of integer counts. For each unit:
+
+1. The contexts of orders 8 down to 1 (first the nearest context, order −1, when it is on and
+   the order-8 context was never seen), each
+   seen without the excluded units: total `t` of the counts and distinct units `d`. A context
+   absent or with `d = 0` is skipped.
+2. In a context: the units with their counts (a leaf in slot order; a branched context depth
+   first through its 1:8 tree, children in digit order; excluded units left out), then the
+   escape with width `e = See::escape(order, d, t)` (learned per class; starts from method C). The class is
+   updated after every visit (escaped or not), alike in encoder and decoder.
+3. After an escape, the units of that context join the excluded ones if it holds at most
+   256 units (`EXCLUDE_MAX`); a larger context excludes nothing.
+4. Then the dictionary in id order (Fenwick tree), without the excluded units, with the escape
+   of width = number of units left; then spelling by bytes (order 1, order 0, uniform over 257
+   with 256 = end of unit).
+
+Only a mind in the same state decodes the bytes.

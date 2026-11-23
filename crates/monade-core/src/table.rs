@@ -16,6 +16,12 @@
 //!   room was measured worse after training: the table fills with one-off contexts.)
 //! - **Errors apart** (decision 2C): each context counts the times its strongest unit was not
 //!   what came; sleep prunes a context wrong more often than it was used.
+//! - **Sleep keeps what it learned** (0.9.7): sleep never lowers a score. It tidies (the
+//!   unreliable contexts of decision 2C, records no context reaches, totals rebuilt) and
+//!   deletes links only when memory needs it: when more than [`FILL_HIGH`] of a partition's
+//!   records are in use, a threshold rises from the lowest score until deleting every link up to
+//!   it brings the use down to [`FILL_LOW`]; with room it deletes no link. A deleted link leaves
+//!   a scar, and a scarred link comes back at its second sighting (the doorkeeper's rule).
 //! - **Space-Saving** (decision 3B): a full leaf at the deepest level replaces its weakest link;
 //!   the newcomer enters at its score + 1.
 //! - **Partitions:** the 3 high bits of the key (one octal digit) choose the partition; all
@@ -32,6 +38,10 @@ pub const DEPTH: usize = 8;
 pub const PARTS: usize = 8;
 /// Bytes of one record (56) with its key in the key column (8).
 pub const RECORD_BYTES: u64 = 64;
+/// Use of a partition (records in use, in thousandths) above which sleep deletes (Proposed).
+pub const FILL_HIGH: u64 = 900;
+/// Use of a partition (in thousandths) a sleep under pressure brings it down to (Proposed).
+pub const FILL_LOW: u64 = 750;
 
 /// One record: key; 4 words (leaf: 8 ids; node: 8 child totals); 1 word (leaf: 8 scores;
 /// head node: distinct units | strongest unit << 32); 1 word (length, errors, flags).
@@ -58,7 +68,12 @@ fn child(key: u64, digit: usize) -> u64 {
 
 /// The octal digit of a unit at depth `level` of a context tree.
 fn digit(id: u32, level: usize) -> usize {
-    ((mix64(u64::from(id) ^ 0xa5a5_5a5a_c3c3_3c3c) >> (3 * level)) & 7) as usize
+    ((tag(id) >> (3 * level)) & 7) as usize
+}
+
+/// The mix of a unit whose octal digits are its digits at each depth (see [`digit`]).
+fn tag(id: u32) -> u64 {
+    mix64(u64::from(id) ^ 0xa5a5_5a5a_c3c3_3c3c)
 }
 
 fn part_of(key: u64) -> usize {
@@ -132,26 +147,106 @@ fn strength(r: &Rec) -> u64 {
 /// The check of a scar for (context key, unit), shared by the threads.
 pub type ScarCheck<'a> = &'a (dyn Fn(u64, u32) -> bool + Sync);
 
-/// The links of a small context (one record), in order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Links {
-    /// Unit ids and their scores.
-    pub items: Vec<(u32, Score)>,
+/// The units excluded from one prediction (exclusion as in PPM), in the order they were
+/// excluded. Every unit id has a mark: the batch (one context) that excluded it; the marks of
+/// an earlier prediction are below `base`, so clearing costs nothing and membership one read.
+/// A batch adds again a unit it already added (the list counts it twice, as the code expects).
+#[derive(Clone, Debug)]
+pub struct Excluded {
+    list: Vec<u32>,
+    mark: Vec<u32>,
+    base: u32,
+    now: u32,
 }
 
-impl Links {
-    /// The links, in order.
-    pub fn links(&self) -> impl Iterator<Item = (u32, Score)> + '_ {
-        self.items.iter().copied()
+impl Default for Excluded {
+    fn default() -> Self {
+        Excluded::new()
+    }
+}
+
+impl Excluded {
+    /// No unit excluded.
+    pub fn new() -> Excluded {
+        Excluded {
+            list: Vec::new(),
+            mark: Vec::new(),
+            base: 1,
+            now: 1,
+        }
     }
 
-    /// The strongest link (ties: the first).
-    pub fn best(&self) -> Option<u32> {
-        self.items
-            .iter()
-            .enumerate()
-            .max_by_key(|&(k, &(_, s))| (s, core::cmp::Reverse(k)))
-            .map(|(_, &(id, _))| id)
+    /// Forgets every excluded unit (a new prediction).
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.open();
+        self.base = self.now;
+    }
+
+    /// Opens a new batch (the units of one context).
+    pub(crate) fn open(&mut self) {
+        if self.now == u32::MAX {
+            let base = self.base;
+            self.mark
+                .iter_mut()
+                .for_each(|m| *m = u32::from(*m >= base));
+            (self.base, self.now) = (1, 1);
+        }
+        self.now += 1;
+    }
+
+    /// Adds `id` in the open batch, unless an earlier batch excluded it.
+    pub(crate) fn add(&mut self, id: u32) {
+        let i = id as usize;
+        if i >= self.mark.len() {
+            self.mark.resize(i + 1, 0);
+        }
+        let m = self.mark[i];
+        if m < self.base || m == self.now {
+            self.mark[i] = self.now;
+            self.list.push(id);
+        }
+    }
+
+    /// Whether `id` is excluded.
+    pub fn contains(&self, id: u32) -> bool {
+        self.mark.get(id as usize).is_some_and(|&m| m >= self.base)
+    }
+
+    /// Units in the list.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Whether no unit is excluded.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The excluded units, in the order they were excluded.
+    pub fn iter(&self) -> impl Iterator<Item = &u32> + '_ {
+        self.list.iter()
+    }
+}
+
+/// One context as a prediction sees it: gathered once by [`Table::view`], then read by
+/// [`Table::locate`], [`Table::seek`] and [`Table::exclude`] while the table and the excluded
+/// units do not change. Reused from context to context (its buffers stay allocated).
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    part: usize,
+    head: usize,
+    visit: bool,
+    units: u64,
+    links: Vec<(u32, u64)>,
+    present: Vec<(u64, u64)>,
+    work: Vec<(u32, u64, usize)>,
+}
+
+impl View {
+    /// Distinct units of the context, exclusions apart.
+    pub fn units(&self) -> u64 {
+        self.units
     }
 }
 
@@ -211,6 +306,13 @@ impl Part {
         false
     }
 
+    /// Whether a link deleted by a sleep (a scar) is kept out: the first sighting after its
+    /// deletion only marks the doorkeeper, from the second on it comes back (the same rule as
+    /// a new context). Without scars the doorkeeper is not touched.
+    fn scarred(&mut self, key: u64, id: u32, scar: ScarCheck<'_>) -> bool {
+        scar(key, id) && !self.admit(key ^ mix64(u64::from(id) ^ 0x2545_f491_4f6c_dd1d))
+    }
+
     /// A free record for `key`, never one of `pinned` (the path being written).
     fn take(&mut self, key: u64, pinned: &[usize]) -> Option<usize> {
         let b = self.base(key);
@@ -260,7 +362,7 @@ impl Part {
     /// One observation: `id` followed the context `key`. Returns whether a link was added.
     fn observe(&mut self, key: u64, id: u32, init: Score, scar: ScarCheck<'_>) -> bool {
         let Some(head) = self.slot(key) else {
-            if scar(key, id) || !self.admit(key) {
+            if self.scarred(key, id, scar) || !self.admit(key) {
                 return false;
             }
             let Some(i) = self.take(key, &[]) else {
@@ -293,7 +395,7 @@ impl Part {
             i = match self.slot(ck) {
                 Some(c) => c,
                 None => {
-                    if scar(key, id) {
+                    if self.scarred(key, id, scar) {
                         return false;
                     }
                     let pinned: Vec<usize> = path.iter().map(|p| p.0).collect();
@@ -323,7 +425,7 @@ impl Part {
                 set_score(r, k, s);
             }
             None => {
-                if scar(key, id) {
+                if self.scarred(key, id, scar) {
                     return false;
                 }
                 if len(&self.recs[leaf]) < WAYS {
@@ -502,33 +604,64 @@ impl Part {
     /// Whether the excluded units of a branched context are best found by visiting its units
     /// (few units) or by looking each excluded unit up (many units). Encoder and decoder decide
     /// alike, so the code stays valid either way.
-    fn visit(&self, r: &Rec, excluded: &[u32]) -> bool {
+    fn visit(&self, r: &Rec, excluded: &Excluded) -> bool {
         node_distinct(r) <= 4 * excluded.len() as u64
     }
 
-    /// Total count and distinct units of a context, without the excluded units
-    /// (`excluded` is sorted).
-    fn totals(&self, key: u64, excluded: &[u32]) -> Option<(u64, u64)> {
+    /// Gathers the context `key` into `v` once for a prediction; returns its total count and
+    /// distinct units without the excluded ones. A leaf, or a branched context with many
+    /// exclusions, keeps every unit (code order); a branched one keeps the excluded units present.
+    fn view(&self, key: u64, ex: &Excluded, v: &mut View) -> Option<(u64, u64)> {
+        v.links.clear();
+        v.present.clear();
         let head = self.slot(key)?;
         let r = &self.recs[head];
-        if !is_node(r) || (!excluded.is_empty() && self.visit(r, excluded)) {
-            let (mut t, mut d) = (0, 0);
+        v.head = head;
+        v.units = if is_node(r) {
+            node_distinct(r)
+        } else {
+            len(r) as u64
+        };
+        v.visit = !is_node(r) || (!ex.is_empty() && self.visit(r, ex));
+        if v.visit {
+            let links = &mut v.links;
             self.each_link(head, &mut |lid, c| {
-                if excluded.binary_search(&lid).is_err() {
+                links.push((lid, c));
+                false
+            });
+            let (mut t, mut d) = (0, 0);
+            for &(lid, c) in &v.links {
+                if !ex.contains(lid) {
                     t += c;
                     d += 1;
                 }
-                false
-            });
+            }
             return Some((t, d));
         }
         let mut t: u64 = (0..8).map(|k| total_at(r, k)).sum();
         let mut d = node_distinct(r);
-        for &e in excluded {
-            if let Some(c) = self.count_of(key, e) {
-                t = t.saturating_sub(c);
-                d = d.saturating_sub(1);
+        // The excluded units are looked up as by `count_of`, but level by level: the lookups
+        // of one level do not depend on each other, so the memory serves them together.
+        v.work.clear();
+        v.work.extend(ex.iter().map(|&e| (e, tag(e), head)));
+        for level in 0..=DEPTH {
+            let mut kept = 0;
+            for j in 0..v.work.len() {
+                let (e, g, i) = v.work[j];
+                let r = &self.recs[i];
+                if !is_node(r) {
+                    if let Some(k) = (0..len(r)).find(|&k| id_at(r, k) == e) {
+                        let c = count(score_at(r, k));
+                        v.present.push((g, c));
+                        t = t.saturating_sub(c);
+                        d = d.saturating_sub(1);
+                    }
+                } else if let Some(c) = self.slot(child(r[0], ((g >> (3 * level)) & 7) as usize)) {
+                    v.work[kept] = (e, g, c);
+                    kept += 1;
+                }
             }
+            v.work.truncate(kept);
         }
         Some((t, d))
     }
@@ -553,126 +686,121 @@ impl Part {
         (0..len(r)).any(|k| f(id_at(r, k), count(score_at(r, k))))
     }
 
-    /// The excluded units present in the context, with their counts.
-    fn present(&self, key: u64, excluded: &[u32]) -> Vec<(u32, u64)> {
-        excluded
-            .iter()
-            .filter_map(|&e| self.count_of(key, e).map(|c| (e, c)))
-            .collect()
-    }
-
-    /// Child total `s` of node `r` at `level` under the digits `prefix`, without the excluded below it.
-    fn adjusted(&self, r: &Rec, s: usize, prefix: &[usize], ex: &[(u32, u64)]) -> u64 {
-        let level = prefix.len();
-        let mut t = total_at(r, s);
-        for &(e, c) in ex {
-            if digit(e, level) == s && prefix.iter().enumerate().all(|(l, &p)| digit(e, l) == p) {
-                t = t.saturating_sub(c);
+    /// The child totals of node `r` at `level` under the digits `prefix` (3 bits each, the
+    /// first lowest), without the excluded units present below them.
+    fn adjusted(r: &Rec, level: usize, prefix: u64, present: &[(u64, u64)]) -> [u64; 8] {
+        let mask = (1u64 << (3 * level)) - 1;
+        let mut sub = [0u64; 8];
+        for &(t, c) in present {
+            if t & mask == prefix {
+                sub[((t >> (3 * level)) & 7) as usize] += c;
             }
         }
-        t
+        core::array::from_fn(|s| total_at(r, s).saturating_sub(sub[s]))
     }
 
-    /// The interval of `id` among the non-excluded units: (low, count).
-    fn locate(&self, key: u64, id: u32, excluded: &[u32]) -> Option<(u64, u64)> {
-        let mut i = self.slot(key)?;
-        if !is_node(&self.recs[i]) || (!excluded.is_empty() && self.visit(&self.recs[i], excluded))
-        {
-            let (mut low, mut out) = (0u64, None);
-            self.each_link(i, &mut |lid, c| {
-                if excluded.binary_search(&lid).is_ok() {
-                    return false;
-                }
-                if lid == id {
-                    out = Some((low, c));
-                    return true;
-                }
-                low += c;
-                false
-            });
-            return out;
-        }
-        let ex = self.present(key, excluded);
-        let mut low = 0u64;
-        let mut prefix: Vec<usize> = Vec::new();
-        for _ in 0..=DEPTH {
-            let r = &self.recs[i];
-            if !is_node(r) {
-                for k in 0..len(r) {
-                    let lid = id_at(r, k);
-                    if excluded.binary_search(&lid).is_ok() {
-                        continue;
-                    }
-                    let c = count(score_at(r, k));
-                    if lid == id {
-                        return Some((low, c));
-                    }
-                    low += c;
-                }
-                return None;
+    /// The first unit of the leaf `r`, among the non-excluded, for which `hit(id, low, count)`;
+    /// `low` starts at `low`.
+    fn scan(
+        r: &Rec,
+        mut low: u64,
+        ex: &Excluded,
+        hit: impl Fn(u32, u64, u64) -> bool,
+    ) -> Option<(u32, u64, u64)> {
+        for k in 0..len(r) {
+            let lid = id_at(r, k);
+            if ex.contains(lid) {
+                continue;
             }
-            let d = digit(id, prefix.len());
-            for s in 0..d {
-                low += self.adjusted(r, s, &prefix, &ex);
+            let c = count(score_at(r, k));
+            if hit(lid, low, c) {
+                return Some((lid, low, c));
             }
-            prefix.push(d);
-            i = self.slot(child(r[0], d))?;
+            low += c;
         }
         None
     }
 
-    /// The unit at `target` among the non-excluded units: (id, low, count).
-    fn seek(&self, key: u64, target: u64, excluded: &[u32]) -> Option<(u32, u64, u64)> {
-        let mut i = self.slot(key)?;
-        if !is_node(&self.recs[i]) || (!excluded.is_empty() && self.visit(&self.recs[i], excluded))
-        {
-            let (mut low, mut out) = (0u64, None);
-            self.each_link(i, &mut |lid, c| {
-                if excluded.binary_search(&lid).is_ok() {
-                    return false;
+    /// The first unit of a gathered context, among the non-excluded, for which
+    /// `hit(id, low, count)`; a branched one is descended choosing the child with `pick`.
+    fn find(
+        &self,
+        v: &View,
+        ex: &Excluded,
+        hit: impl Fn(u32, u64, u64) -> bool,
+        pick: impl Fn(&[u64; 8], usize, u64) -> Option<usize>,
+    ) -> Option<(u32, u64, u64)> {
+        if v.visit {
+            let mut low = 0u64;
+            for &(lid, c) in &v.links {
+                if ex.contains(lid) {
+                    continue;
                 }
-                if target < low + c {
-                    out = Some((lid, low, c));
-                    return true;
+                if hit(lid, low, c) {
+                    return Some((lid, low, c));
                 }
                 low += c;
-                false
-            });
-            return out;
+            }
+            return None;
         }
-        let ex = self.present(key, excluded);
-        let mut low = 0u64;
-        let mut prefix: Vec<usize> = Vec::new();
-        for _ in 0..=DEPTH {
+        let (mut i, mut low, mut prefix) = (v.head, 0u64, 0u64);
+        for level in 0..=DEPTH {
             let r = &self.recs[i];
             if !is_node(r) {
-                for k in 0..len(r) {
-                    let lid = id_at(r, k);
-                    if excluded.binary_search(&lid).is_ok() {
-                        continue;
-                    }
-                    let c = count(score_at(r, k));
-                    if target < low + c {
-                        return Some((lid, low, c));
-                    }
-                    low += c;
-                }
-                return None;
+                return Self::scan(r, low, ex, hit);
             }
-            let mut chosen = None;
-            for s in 0..8 {
-                let t = self.adjusted(r, s, &prefix, &ex);
-                if target < low + t {
-                    chosen = Some(s);
-                    break;
-                }
-                low += t;
-            }
-            let s = chosen?;
-            prefix.push(s);
+            let totals = Self::adjusted(r, level, prefix, &v.present);
+            let s = pick(&totals, level, low)?;
+            low += totals[..s].iter().sum::<u64>();
+            prefix |= (s as u64) << (3 * level);
             i = self.slot(child(r[0], s))?;
         }
         None
+    }
+
+    /// The interval of `id` among the non-excluded units of a gathered context: (low, count).
+    fn locate(&self, v: &View, id: u32, ex: &Excluded) -> Option<(u64, u64)> {
+        self.find(
+            v,
+            ex,
+            |lid, _, _| lid == id,
+            |_, level, _| Some(digit(id, level)),
+        )
+        .map(|(_, low, c)| (low, c))
+    }
+
+    /// The unit at `target` among the non-excluded units of a gathered context: (id, low, count).
+    fn seek(&self, v: &View, target: u64, ex: &Excluded) -> Option<(u32, u64, u64)> {
+        self.find(
+            v,
+            ex,
+            |_, low, c| target < low + c,
+            |totals, _, low| {
+                let mut low = low;
+                for (s, &t) in totals.iter().enumerate() {
+                    if target < low + t {
+                        return Some(s);
+                    }
+                    low += t;
+                }
+                None
+            },
+        )
+    }
+
+    /// Adds every unit of a gathered context to the excluded ones (one batch).
+    fn exclude(&self, v: &View, ex: &mut Excluded) {
+        ex.open();
+        if v.visit {
+            for &(lid, _) in &v.links {
+                ex.add(lid);
+            }
+        } else {
+            self.each_link(v.head, &mut |lid, _| {
+                ex.add(lid);
+                false
+            });
+        }
     }
 
     /// Every unit of a context with its count (all leaves; for prediction).
@@ -690,11 +818,14 @@ impl Part {
         }
     }
 
-    /// Sleep of one tree: decay leaves, rebuild totals; returns (total, distinct, best).
+    /// Sleep of one tree: the links of score `threshold` or less are deleted (each leaves a
+    /// scar through `mark`), the others keep their score; totals, distinct units and the
+    /// strongest unit are rebuilt. Returns (total, distinct, best).
     fn sleep_tree(
         &mut self,
         i: usize,
         head_key: u64,
+        threshold: u8,
         touched: &mut [u64],
         mark: &mut dyn FnMut(u64, u32),
         out: &mut crate::mind::Sleep,
@@ -707,7 +838,7 @@ impl Part {
             for s in 0..8 {
                 let ck = child(r[0], s);
                 let (ct, cd, cb) = match self.slot(ck) {
-                    Some(c) => self.sleep_tree(c, head_key, touched, mark, out),
+                    Some(c) => self.sleep_tree(c, head_key, threshold, touched, mark, out),
                     None => (0, 0, None),
                 };
                 set_id(&mut node, s, ct.min(u64::from(u32::MAX)) as u32);
@@ -722,7 +853,6 @@ impl Part {
             if t == 0 && !is_head(&r) {
                 self.recs[i] = [0; 7];
                 self.keys[i] = 0;
-                out.contexts_removed += 1;
                 return (0, 0, None);
             }
             if is_head(&r) {
@@ -732,13 +862,12 @@ impl Part {
             return (t, d, best);
         }
         let n = len(&r);
-        out.links_before += n as u64;
         let mut kept = [r[0], 0, 0, 0, 0, 0, r[6] & !0xff];
         let mut m = 0;
         let mut best: Option<(u32, u64)> = None;
         for k in 0..n {
-            let mut s = score_at(&r, k);
-            if s.decay() {
+            let s = score_at(&r, k);
+            if s.get() <= threshold && !s.is_foundational() {
                 out.deleted += 1;
                 self.links -= 1;
                 mark(head_key, id_at(&r, k));
@@ -754,7 +883,6 @@ impl Part {
         if m == 0 {
             self.recs[i] = [0; 7];
             self.keys[i] = 0;
-            out.contexts_removed += 1;
             return (0, 0, None);
         }
         set_len(&mut kept, m);
@@ -773,14 +901,68 @@ impl Part {
             }
         } else {
             out.deleted += len(&r) as u64;
-            out.links_before += len(&r) as u64;
             self.links -= len(&r) as u64;
         }
         self.recs[i] = [0; 7];
         self.keys[i] = 0;
     }
 
+    /// Records in use.
+    fn used(&self) -> u64 {
+        self.keys.iter().filter(|&&k| k != 0).count() as u64
+    }
+
+    /// The threshold of a sleep: 0 (nothing to delete) while at most [`FILL_HIGH`] of the
+    /// records are in use; above it, the lowest score such that deleting every link up to it
+    /// brings the use down to [`FILL_LOW`]. It counts only the leaves it would empty (nodes
+    /// and contexts emptied with them free more), so the use ends at or below the low mark.
+    fn threshold(&self) -> u8 {
+        let n = self.recs.len() as u64;
+        let used = self.used();
+        if used * 1000 <= n * FILL_HIGH {
+            return 0;
+        }
+        let need = used - n * FILL_LOW / 1000;
+        let mut leaves = [0u64; 256];
+        for (r, &k) in self.recs.iter().zip(&self.keys) {
+            if k != 0 && !is_node(r) {
+                leaves[strength(r) as usize] += 1;
+            }
+        }
+        let mut freed = leaves[0];
+        for t in 1..=Score::MAX_LEARNED.get() {
+            freed += leaves[usize::from(t)];
+            if freed >= need {
+                return t;
+            }
+        }
+        Score::MAX_LEARNED.get()
+    }
+
+    /// Sleep of a partition: first a sweep that deletes no link of a reliable context
+    /// (unreliable contexts and unreachable records go, totals are rebuilt); then, only if
+    /// memory needs it, a second sweep deletes the links up to the threshold.
     fn sleep(&mut self, mark: &mut dyn FnMut(u64, u32), out: &mut crate::mind::Sleep) {
+        out.records += self.recs.len() as u64;
+        out.used_before += self.used();
+        out.links_before += self.links;
+        self.sweep(0, mark, out);
+        let threshold = self.threshold();
+        if threshold > 0 {
+            self.sweep(threshold, mark, out);
+            out.threshold = out.threshold.max(threshold);
+        }
+        out.used_after += self.used();
+    }
+
+    /// One pass over every context: unreliable contexts (decision 2C) and records no context
+    /// reaches are removed, every tree goes through [`Part::sleep_tree`].
+    fn sweep(
+        &mut self,
+        threshold: u8,
+        mark: &mut dyn FnMut(u64, u32),
+        out: &mut crate::mind::Sleep,
+    ) {
         let mut touched = vec![0u64; self.recs.len().div_ceil(64)];
         for i in 0..self.recs.len() {
             let r = self.recs[i];
@@ -798,16 +980,19 @@ impl Part {
             if u64::from(errors(&r)) > used.max(8) {
                 self.clear_tree(i, out);
                 out.contexts_removed += 1;
+                out.unreliable += 1;
                 continue;
             }
-            let (t, _, _) = self.sleep_tree(i, r[0], &mut touched, mark, out);
-            if t == 0 && self.keys[i] != 0 {
+            self.sleep_tree(i, r[0], threshold, &mut touched, mark, out);
+            if self.keys[i] == 0 {
+                out.contexts_removed += 1;
+            } else if !is_node(&self.recs[i]) || (0..8).any(|k| total_at(&self.recs[i], k) > 0) {
+                set_errors(&mut self.recs[i], 0);
+            } else {
+                // A branched context left without links.
                 self.recs[i] = [0; 7];
                 self.keys[i] = 0;
                 out.contexts_removed += 1;
-            }
-            if self.keys[i] != 0 {
-                set_errors(&mut self.recs[i], 0);
             }
         }
         // Records no head reaches any more (their head gave way) are cleared.
@@ -869,40 +1054,33 @@ impl Table {
         p.slot(k).is_some()
     }
 
-    /// The links of a small context (None when absent or when it has branched).
-    pub fn leaf_links(&self, key: u64) -> Option<Links> {
-        let (p, k) = self.part(key);
-        let r = &p.recs[p.slot(k)?];
-        if is_node(r) {
-            return None;
-        }
-        Some(Links {
-            items: (0..len(r)).map(|j| (id_at(r, j), score_at(r, j))).collect(),
-        })
-    }
-
     /// The strongest unit of a context.
     pub fn best(&self, key: u64) -> Option<u32> {
         let (p, k) = self.part(key);
         p.best_of(p.slot(k)?).map(|b| b.0)
     }
 
-    /// Total count and distinct units, without the excluded (None: no context).
-    pub fn totals(&self, key: u64, excluded: &[u32]) -> Option<(u64, u64)> {
+    /// Gathers the context `key` into `v` for one prediction; returns its total count and
+    /// distinct units without the excluded (None: no context).
+    pub fn view(&self, key: u64, ex: &Excluded, v: &mut View) -> Option<(u64, u64)> {
         let (p, k) = self.part(key);
-        p.totals(k, excluded)
+        v.part = part_of(k);
+        p.view(k, ex, v)
     }
 
-    /// The interval (low, count) of a unit among the non-excluded ones.
-    pub fn locate(&self, key: u64, id: u32, excluded: &[u32]) -> Option<(u64, u64)> {
-        let (p, k) = self.part(key);
-        p.locate(k, id, excluded)
+    /// The interval (low, count) of a unit among the non-excluded ones of a gathered context.
+    pub fn locate(&self, v: &View, id: u32, ex: &Excluded) -> Option<(u64, u64)> {
+        self.parts[v.part].locate(v, id, ex)
     }
 
-    /// The unit at `target` among the non-excluded ones: (id, low, count).
-    pub fn seek(&self, key: u64, target: u64, excluded: &[u32]) -> Option<(u32, u64, u64)> {
-        let (p, k) = self.part(key);
-        p.seek(k, target, excluded)
+    /// The unit at `target` among the non-excluded ones of a gathered context: (id, low, count).
+    pub fn seek(&self, v: &View, target: u64, ex: &Excluded) -> Option<(u32, u64, u64)> {
+        self.parts[v.part].seek(v, target, ex)
+    }
+
+    /// Adds every unit of a gathered context to the excluded ones.
+    pub fn exclude(&self, v: &View, ex: &mut Excluded) {
+        self.parts[v.part].exclude(v, ex);
     }
 
     /// Every unit of a context with its count.
@@ -954,7 +1132,10 @@ impl Table {
         self.scratch = per;
     }
 
-    /// Sleep over every context; `mark(context key, unit)` for every deleted link.
+    /// Sleep over every partition (the rule is in the module documentation): no score is
+    /// lowered; links are deleted only in a partition filled above [`FILL_HIGH`], and
+    /// `mark(context key, unit)` is called for each of them (not for the links of unreliable
+    /// contexts, decision 2C).
     pub fn sleep(&mut self, mark: &mut dyn FnMut(u64, u32), out: &mut crate::mind::Sleep) {
         for p in &mut self.parts {
             p.sleep(mark, out);
@@ -1072,6 +1253,146 @@ mod tests {
         t.observe(key, id, NO);
     }
 
+    /// The excluded units `ids`, as one batch.
+    fn excluded(ids: &[u32]) -> Excluded {
+        let mut ex = Excluded::new();
+        ex.open();
+        ids.iter().for_each(|&id| ex.add(id));
+        ex
+    }
+
+    fn totals(t: &Table, key: u64, ids: &[u32]) -> Option<(u64, u64)> {
+        t.view(key, &excluded(ids), &mut View::default())
+    }
+
+    fn locate(t: &Table, key: u64, id: u32, ids: &[u32]) -> Option<(u64, u64)> {
+        let (ex, mut v) = (excluded(ids), View::default());
+        t.view(key, &ex, &mut v)?;
+        t.locate(&v, id, &ex)
+    }
+
+    fn seek(t: &Table, key: u64, target: u64, ids: &[u32]) -> Option<(u32, u64, u64)> {
+        let (ex, mut v) = (excluded(ids), View::default());
+        t.view(key, &ex, &mut v)?;
+        t.seek(&v, target, &ex)
+    }
+
+    /// The reference of 0.9.7: totals, interval and seek with a sorted list of excluded units,
+    /// every context walked again for each question.
+    mod reference {
+        use super::super::*;
+
+        fn visit(r: &Rec, excluded: &[u32]) -> bool {
+            node_distinct(r) <= 4 * excluded.len() as u64
+        }
+
+        pub fn totals(p: &Part, key: u64, excluded: &[u32]) -> Option<(u64, u64)> {
+            let head = p.slot(key)?;
+            let r = &p.recs[head];
+            if !is_node(r) || (!excluded.is_empty() && visit(r, excluded)) {
+                let (mut t, mut d) = (0, 0);
+                p.each_link(head, &mut |lid, c| {
+                    if excluded.binary_search(&lid).is_err() {
+                        t += c;
+                        d += 1;
+                    }
+                    false
+                });
+                return Some((t, d));
+            }
+            let mut t: u64 = (0..8).map(|k| total_at(r, k)).sum();
+            let mut d = node_distinct(r);
+            for &e in excluded {
+                if let Some(c) = p.count_of(key, e) {
+                    t = t.saturating_sub(c);
+                    d = d.saturating_sub(1);
+                }
+            }
+            Some((t, d))
+        }
+
+        fn adjusted(r: &Rec, s: usize, prefix: &[usize], ex: &[(u32, u64)]) -> u64 {
+            let level = prefix.len();
+            let mut t = total_at(r, s);
+            for &(e, c) in ex {
+                if digit(e, level) == s && prefix.iter().enumerate().all(|(l, &p)| digit(e, l) == p)
+                {
+                    t = t.saturating_sub(c);
+                }
+            }
+            t
+        }
+
+        /// `target`: Ok(id) locates a unit, Err(x) seeks the unit at x.
+        pub fn find(
+            p: &Part,
+            key: u64,
+            target: Result<u32, u64>,
+            excluded: &[u32],
+        ) -> Option<(u32, u64, u64)> {
+            let hit = |lid: u32, low: u64, c: u64| match target {
+                Ok(id) => lid == id,
+                Err(x) => x < low + c,
+            };
+            let mut i = p.slot(key)?;
+            if !is_node(&p.recs[i]) || (!excluded.is_empty() && visit(&p.recs[i], excluded)) {
+                let (mut low, mut out) = (0u64, None);
+                p.each_link(i, &mut |lid, c| {
+                    if excluded.binary_search(&lid).is_ok() {
+                        return false;
+                    }
+                    if hit(lid, low, c) {
+                        out = Some((lid, low, c));
+                        return true;
+                    }
+                    low += c;
+                    false
+                });
+                return out;
+            }
+            let ex: Vec<(u32, u64)> = excluded
+                .iter()
+                .filter_map(|&e| p.count_of(key, e).map(|c| (e, c)))
+                .collect();
+            let mut low = 0u64;
+            let mut prefix: Vec<usize> = Vec::new();
+            for _ in 0..=DEPTH {
+                let r = &p.recs[i];
+                if !is_node(r) {
+                    for k in 0..len(r) {
+                        let lid = id_at(r, k);
+                        if excluded.binary_search(&lid).is_ok() {
+                            continue;
+                        }
+                        let c = count(score_at(r, k));
+                        if hit(lid, low, c) {
+                            return Some((lid, low, c));
+                        }
+                        low += c;
+                    }
+                    return None;
+                }
+                let mut chosen = None;
+                for s in 0..8 {
+                    let t = adjusted(r, s, &prefix, &ex);
+                    let stop = match target {
+                        Ok(id) => digit(id, prefix.len()) == s,
+                        Err(x) => x < low + t,
+                    };
+                    if stop {
+                        chosen = Some(s);
+                        break;
+                    }
+                    low += t;
+                }
+                let s = chosen?;
+                prefix.push(s);
+                i = p.slot(child(r[0], s))?;
+            }
+            None
+        }
+    }
+
     #[test]
     fn the_doorkeeper_lets_in_the_second_sighting() {
         let mut t = Table::with_bytes(1 << 20);
@@ -1095,58 +1416,208 @@ mod tests {
             t.observe(key, 7, NO);
             counts[7] += 1;
         }
-        let (tot, d) = t.totals(key, &[]).unwrap();
+        let (tot, d) = totals(&t, key, &[]).unwrap();
         assert_eq!(d, 3000);
         assert_eq!(tot, counts.iter().sum::<u64>());
         assert_eq!(t.best(key), Some(7));
         // Every unit is found where the intervals say, and the intervals tile [0, total).
         let mut seen = vec![false; tot as usize];
         for id in 0..3000u32 {
-            let (low, c) = t.locate(key, id, &[]).unwrap();
+            let (low, c) = locate(&t, key, id, &[]).unwrap();
             assert_eq!(c, counts[id as usize]);
             for x in low..low + c {
                 assert!(!seen[x as usize]);
                 seen[x as usize] = true;
-                assert_eq!(t.seek(key, x, &[]).map(|s| s.0), Some(id));
+                assert_eq!(seek(&t, key, x, &[]).map(|s| s.0), Some(id));
             }
         }
         assert!(seen.iter().all(|&s| s));
         // With exclusions, the same tiling over what is left.
         let ex = [5u32, 7, 2999];
-        let (tot2, d2) = t.totals(key, &ex).unwrap();
+        let (tot2, d2) = totals(&t, key, &ex).unwrap();
         assert_eq!(d2, 2997);
         assert_eq!(tot2, tot - 1 - 11 - 1);
         let mut low_sum = 0;
         for id in (0..3000u32).filter(|i| !ex.contains(i)) {
-            let (low, c) = t.locate(key, id, &ex).unwrap();
-            assert_eq!(t.seek(key, low, &ex).map(|s| s.0), Some(id));
+            let (low, c) = locate(&t, key, id, &ex).unwrap();
+            assert_eq!(seek(&t, key, low, &ex).map(|s| s.0), Some(id));
             low_sum += c;
         }
         assert_eq!(low_sum, tot2);
         assert_eq!(t.all_links(key).len(), 3000);
     }
 
-    #[test]
-    fn sleep_keeps_trees_consistent() {
-        let mut t = Table::with_bytes(1 << 22);
+    /// Every context of `keys` in the table has exact totals, distinct count and strongest unit.
+    fn consistent(t: &Table, keys: &[u64]) -> bool {
+        keys.iter().all(|&k| {
+            let Some((tot, d)) = totals(t, k, &[]) else {
+                return true;
+            };
+            let all = t.all_links(k);
+            let top = all.iter().map(|x| x.1).max().unwrap_or(0);
+            let best = t
+                .best(k)
+                .and_then(|b| all.iter().find(|x| x.0 == b))
+                .map(|x| x.1);
+            d == all.len() as u64
+                && tot == all.iter().map(|x| x.1).sum::<u64>()
+                && best == Some(top)
+        })
+    }
+
+    /// The table of `sleep_under_pressure`: one large context (key 99, 300 units seen 1 to 3
+    /// times) and 400 small ones, all in partition 0 of a table of 128 records per partition.
+    fn crowded() -> (Table, Vec<u64>) {
+        let mut t = Table::with_bytes(1 << 16);
         let key = 99;
         seen_twice(&mut t, key, 0);
-        for id in 1..500u32 {
+        for id in 1..300u32 {
             for _ in 0..(1 + id % 3) {
                 t.observe(key, id, NO);
             }
         }
+        let mut keys = vec![key];
+        for j in 0..400u64 {
+            let k = 1000 + 2 * j;
+            for n in 0..(2 + j % 4) {
+                t.observe(k, (j % 7 + n % 2) as u32, NO);
+            }
+            keys.push(k);
+        }
+        (t, keys)
+    }
+
+    #[test]
+    fn sleep_with_room_deletes_nothing() {
+        let mut t = Table::with_bytes(1 << 22);
+        let (_, keys) = crowded();
+        for &k in &keys {
+            seen_twice(&mut t, k, (k % 5) as u32);
+            t.observe(k, 9, NO);
+        }
+        let before: Vec<_> = t.records().collect();
         let mut s = crate::mind::Sleep::default();
-        t.sleep(&mut |_, _| {}, &mut s);
-        t.sleep(&mut |_, _| {}, &mut s);
-        let (tot, d) = t.totals(key, &[]).unwrap();
-        let all = t.all_links(key);
-        assert_eq!(d, all.len() as u64);
-        assert_eq!(tot, all.iter().map(|x| x.1).sum::<u64>());
-        assert!(s.deleted > 0);
+        t.sleep(&mut |_, _| panic!("no link is deleted with room"), &mut s);
+        assert_eq!((s.deleted, s.threshold, s.contexts_removed), (0, 0, 0));
+        assert_eq!(s.used_before, s.used_after);
+        // Every link kept with its score (control: a sleep under pressure changes them, below).
+        assert_eq!(t.records().collect::<Vec<_>>(), before);
+        assert!(consistent(&t, &keys));
+    }
+
+    #[test]
+    fn sleep_under_pressure_deletes_the_weakest_until_there_is_room() {
+        let (mut t, keys) = crowded();
+        let before: Vec<_> = t.records().collect();
+        let mut s = crate::mind::Sleep::default();
+        let mut marked = Vec::new();
+        t.sleep(&mut |k, id| marked.push((k, id)), &mut s);
+        // Partition 0 was full: above the high mark before, at or below the low mark after.
+        let per = t.records_per_part() as u64;
+        assert!(s.used_before * 1000 > per * FILL_HIGH, "{s:?}");
+        assert!(s.threshold >= Score::INITIAL.get(), "{s:?}");
+        assert!(s.used_after * 1000 <= per * FILL_LOW, "{s:?}");
+        assert_eq!(s.unreliable, 0);
+        assert!(s.deleted > 0 && marked.len() as u64 == s.deleted);
+        assert_eq!(t.link_count(), s.links_before - s.deleted);
+        // What is left is above the threshold; the check is not empty: before the sleep some
+        // links were at or below it (the control that must fail).
+        let above = |r: &[(u64, Vec<Score>)]| {
+            r.iter()
+                .all(|(_, sc)| sc.iter().all(|x| x.get() > s.threshold))
+        };
+        assert!(above(&t.records().collect::<Vec<_>>()));
+        assert!(!above(&before));
+        assert!(consistent(&t, &keys));
+        // A second sleep finds room and deletes nothing.
+        let mut s2 = crate::mind::Sleep::default();
+        t.sleep(&mut |_, _| {}, &mut s2);
+        assert_eq!((s2.deleted, s2.threshold), (0, 0));
+    }
+
+    #[test]
+    fn a_scarred_link_comes_back_at_its_second_sighting() {
+        let mut t = Table::with_bytes(1 << 20);
+        seen_twice(&mut t, 77, 1);
+        let scar: ScarCheck<'_> = &|k, id| k == normal(77) && id == 2;
+        // Control: an unscarred unit enters a known context at once.
+        assert!(t.observe(77, 3, scar));
+        assert!(!t.observe(77, 2, scar));
+        assert!(t.all_links(77).iter().all(|x| x.0 != 2));
+        assert!(t.observe(77, 2, scar));
+        assert!(t.all_links(77).iter().any(|x| x.0 == 2));
+    }
+
+    #[test]
+    fn excluded_marks_batches_and_survives_the_last_stamp() {
+        let mut ex = Excluded::new();
+        ex.clear();
+        ex.open();
+        [5u32, 9, 5].iter().for_each(|&i| ex.add(i));
+        // A batch counts a unit it already added again; a later batch does not.
+        assert_eq!(ex.len(), 3);
+        ex.open();
+        [5u32, 7].iter().for_each(|&i| ex.add(i));
+        assert_eq!(ex.iter().copied().collect::<Vec<_>>(), [5, 9, 5, 7]);
+        assert!(ex.contains(7) && !ex.contains(6) && !ex.contains(1 << 30));
+        ex.now = u32::MAX;
+        ex.base = u32::MAX;
+        ex.mark[9] = u32::MAX;
+        ex.open();
+        assert!(ex.contains(9) && !ex.contains(5));
+        ex.clear();
+        assert!(ex.is_empty() && !ex.contains(9));
     }
 
     proptest! {
+        /// Gathering a context once answers exactly as the reference, which walks it again for
+        /// every question, also in a small table where records give way (orphans, duplicates).
+        #[test]
+        fn view_equals_the_reference(
+            obs in proptest::collection::vec((0u64..6, 0u32..400), 0..4000),
+            ex in proptest::collection::vec(0u32..400, 0..300),
+            probes in proptest::collection::vec(0u64..2000, 1..20),
+        ) {
+            let mut t = Table::with_bytes(1 << 15);
+            for &(k, id) in &obs {
+                t.observe(mix64(k), id ^ (k as u32 & 3), NO);
+            }
+            let mut sorted = ex.clone();
+            sorted.sort_unstable();
+            let ex = excluded(&ex);
+            let mut v = View::default();
+            for k in 0..6 {
+                let (p, key) = t.part(mix64(k));
+                let got = t.view(key, &ex, &mut v);
+                prop_assert_eq!(got, reference::totals(p, key, &sorted));
+                if got.is_none() {
+                    continue;
+                }
+                for id in 0..400 {
+                    prop_assert_eq!(
+                        t.locate(&v, id, &ex),
+                        reference::find(p, key, Ok(id), &sorted).map(|x| (x.1, x.2))
+                    );
+                }
+                for &x in &probes {
+                    prop_assert_eq!(t.seek(&v, x, &ex), reference::find(p, key, Err(x), &sorted));
+                }
+                let mut a = excluded(&sorted);
+                t.exclude(&v, &mut a);
+                let mut b = sorted.clone();
+                let before = b.len();
+                for (lid, _) in t.all_links(key) {
+                    if b[..before].binary_search(&lid).is_err() {
+                        b.push(lid);
+                    }
+                }
+                let mut a: Vec<u32> = a.iter().copied().collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                prop_assert_eq!(a, b);
+            }
+        }
+
         #[test]
         fn parallel_equals_serial(obs in proptest::collection::vec((0u64..300, 0u32..40), 0..3000)) {
             let obs: Vec<(u64, u32, Score)> = obs
@@ -1166,6 +1637,28 @@ mod tests {
             let mut it = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
             let back = Table::read(&mut || it.next(), 40).unwrap();
             prop_assert!(back == a);
+        }
+
+        #[test]
+        fn sleep_keeps_the_rule(obs in proptest::collection::vec((0u64..2000, 0u32..60), 0..6000)) {
+            let mut t = Table::with_bytes(1 << 16);
+            // One partition (small keys), so the threshold reported is its own.
+            for &(k, id) in &obs {
+                t.observe(k % 600 * 2, id % (1 + (k % 50) as u32), NO);
+            }
+            let keys: Vec<u64> = (0..600u64).map(|k| k * 2).collect();
+            let mut s = crate::mind::Sleep::default();
+            t.sleep(&mut |_, _| {}, &mut s);
+            prop_assert!(consistent(&t, &keys));
+            prop_assert_eq!(t.link_count(), t.records().map(|r| r.1.len() as u64).sum::<u64>());
+            let per = t.records_per_part() as u64;
+            if s.threshold == 0 {
+                // With room (after tidying), no link of a reliable context goes.
+                prop_assert!(s.unreliable > 0 || s.deleted == 0);
+            } else {
+                prop_assert!(s.used_after * 1000 <= per * FILL_LOW);
+                prop_assert!(t.records().all(|(_, sc)| sc.iter().all(|x| x.get() > s.threshold)));
+            }
         }
     }
 }

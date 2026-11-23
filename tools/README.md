@@ -18,6 +18,9 @@ uv run --project tools monade-tools dump build --lang all   build the local mirr
 uv run --project tools monade-tools library search "WORDS"  find paragraphs in the library
 uv run --project tools monade-tools library pack            compress older texts, rebuild the index
 uv run --project tools monade-tools library export          one .txt per work in <data>/corpus (the corpus of `monade-run bench`)
+uv run --project tools monade-tools corpus build --lang all  every work of the dumps, cleaned and deduplicated, in <data>/corpus
+uv run --project tools monade-tools corpus status           what the corpus holds
+uv run --project tools monade-tools pmc get --max-mb 500     PMC Open Access articles whose licence allows commercial use
 uv run --project tools python -m unittest discover -s tools/tests
 ```
 

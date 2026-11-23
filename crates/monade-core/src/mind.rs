@@ -15,7 +15,10 @@
 //! 5. the surprise is the code length of what really came, in bits (integers, Q16);
 //! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
 //!    if wrong, −1 in the context that made it; a new link starts low (2);
-//! 7. sleep: every score −1; 1 becomes 0 (deleted), and the deletion leaves a scar.
+//! 7. sleep (0.9.7): no score is lowered; only when the table is nearly full are the weakest
+//!    links deleted, from the lowest score upward, until it has room again; each deletion
+//!    leaves a scar, and a scarred link comes back at its second sighting
+//!    ([`crate::table`]).
 //!
 //! Every context holds at most 8 links (1:8), each a unit with its score.
 //! The code length is proven by a real coder ([`Mind::encode`], [`Mind::decode`]):
@@ -40,7 +43,7 @@ use crate::score::Score;
 use crate::see::See;
 pub use crate::spelling::Spelling;
 use crate::spelling::{Measure, Sink, Writing, SYMS};
-use crate::table::Table;
+use crate::table::{Excluded, Table, View};
 use core::fmt;
 use std::io::{self, Read, Write};
 
@@ -134,10 +137,20 @@ impl Reading {
 pub struct Sleep {
     /// Links before the sleep.
     pub links_before: u64,
-    /// Links deleted (each leaves a scar).
+    /// Links deleted (each leaves a scar, except those of unreliable contexts).
     pub deleted: u64,
-    /// Contexts left empty and removed.
+    /// Contexts removed (left without links, or unreliable).
     pub contexts_removed: u64,
+    /// Unreliable contexts removed (decision 2C: wrong more often than used).
+    pub unreliable: u64,
+    /// The highest score deleted (0: memory had room, nothing was deleted).
+    pub threshold: u8,
+    /// Records of the table.
+    pub records: u64,
+    /// Records in use before the sleep.
+    pub used_before: u64,
+    /// Records in use after the sleep.
+    pub used_after: u64,
 }
 
 /// One candidate of a prediction.
@@ -190,6 +203,13 @@ impl fmt::Display for MindError {
 }
 
 impl std::error::Error for MindError {}
+
+/// The buffers of one vote, reused from unit to unit: the excluded units and the context seen.
+#[derive(Default)]
+struct Vote {
+    ex: Excluded,
+    view: View,
+}
 
 /// The mind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,9 +362,10 @@ impl Mind {
     /// Reads a text: predicts every unit before seeing it, measures the surprise, learns.
     pub fn read(&mut self, text: &str) -> Reading {
         let mut r = Reading::default();
+        let mut vote = Vote::default();
         for u in units(text) {
             let mut m = Measure(0);
-            let mut x = self.step(u, &mut m);
+            let mut x = self.step(u, &mut m, &mut vote);
             x.cost_q16 = m.0;
             r.add(&x);
         }
@@ -358,6 +379,7 @@ impl Mind {
     pub fn measure_frozen(&self, text: &str) -> Reading {
         let mut r = Reading::default();
         let mut history = self.history.clone();
+        let Vote { mut ex, mut view } = Vote::default();
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
@@ -366,26 +388,26 @@ impl Mind {
             if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
                 r.hits += 1;
             }
-            let mut excluded: Vec<u32> = Vec::new();
+            ex.clear();
             let mut done = false;
             for &(order, key) in &chain {
-                let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+                let Some((t, d)) = self.contexts.view(key, &ex, &mut view) else {
                     continue;
                 };
                 if d == 0 {
                     continue;
                 }
                 let e = self.see.escape(order, d, t);
-                if let Some((_, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
+                if let Some((_, c)) = id.and_then(|i| self.contexts.locate(&view, i, &ex)) {
                     r.cost_q16 += cost_q16(c, t + e);
                     done = true;
                     break;
                 }
                 r.cost_q16 += cost_q16(e, t + e);
-                self.exclude(key, &mut excluded);
+                self.exclude(&view, &mut ex);
             }
             if !done {
-                let (t, d) = self.dictionary(&excluded);
+                let (t, d) = self.dictionary(&ex);
                 match id {
                     Some(i) => r.cost_q16 += cost_q16(u64::from(self.counts[i as usize]), t + d),
                     None => {
@@ -411,9 +433,10 @@ impl Mind {
         let us = units(text);
         let mut w = Writing(0, Encoder::new());
         let mut r = Reading::default();
+        let mut vote = Vote::default();
         for u in &us {
             let before = w.0;
-            let mut x = self.step(u, &mut w);
+            let mut x = self.step(u, &mut w, &mut vote);
             x.cost_q16 = w.0 - before;
             r.add(&x);
         }
@@ -433,8 +456,9 @@ impl Mind {
         let mut dec = Decoder::new(&bytes[8..]);
         let mut out = String::new();
         let mut r = Reading::default();
+        let mut vote = Vote::default();
         for _ in 0..n {
-            let u = self.decode_unit(&mut dec)?;
+            let u = self.decode_unit(&mut dec, &mut vote)?;
             r.chars += u.chars().count() as u64;
             r.units += 1;
             out.push_str(&u);
@@ -452,48 +476,36 @@ impl Mind {
 
     /// After an escape, the units of the context join the excluded ones (exclusion as in PPM),
     /// unless the context holds more than [`EXCLUDE_MAX`] units (measured: excluding the very
-    /// large low-order contexts costs time and gains nothing). `excluded` stays sorted.
-    fn exclude(&self, key: u64, excluded: &mut Vec<u32>) {
-        if self
-            .contexts
-            .totals(key, &[])
-            .is_none_or(|(_, d)| d > EXCLUDE_MAX)
-        {
-            return;
+    /// large low-order contexts costs time and gains nothing).
+    fn exclude(&self, view: &View, ex: &mut Excluded) {
+        if view.units() <= EXCLUDE_MAX {
+            self.contexts.exclude(view, ex);
         }
-        let before = excluded.len();
-        for (lid, _) in self.contexts.all_links(key) {
-            if excluded[..before].binary_search(&lid).is_err() {
-                excluded.push(lid);
-            }
-        }
-        excluded.sort_unstable();
+    }
+
+    /// The total count of the excluded units in the dictionary, of those below `below`.
+    fn excluded_count(&self, ex: &Excluded, below: u32) -> u64 {
+        ex.iter()
+            .filter(|&&e| e < below)
+            .map(|&e| u64::from(self.counts[e as usize]))
+            .sum()
     }
 
     /// The dictionary without the excluded units: total count and number of units.
-    fn dictionary(&self, excluded: &[u32]) -> (u64, u64) {
-        let ex: u64 = excluded
-            .iter()
-            .map(|&e| u64::from(self.counts[e as usize]))
-            .sum();
+    fn dictionary(&self, ex: &Excluded) -> (u64, u64) {
         (
-            self.total.saturating_sub(ex),
-            self.units.len() as u64 - excluded.len() as u64,
+            self.total.saturating_sub(self.excluded_count(ex, u32::MAX)),
+            self.units.len() as u64 - ex.len() as u64,
         )
     }
 
     /// The low of unit `i` in the dictionary without the excluded units.
-    fn dictionary_low(&self, i: u32, excluded: &[u32]) -> u64 {
-        let ex: u64 = excluded
-            .iter()
-            .filter(|&&e| e < i)
-            .map(|&e| u64::from(self.counts[e as usize]))
-            .sum();
-        self.cumulative.prefix(i as usize) - ex
+    fn dictionary_low(&self, i: u32, ex: &Excluded) -> u64 {
+        self.cumulative.prefix(i as usize) - self.excluded_count(ex, i)
     }
 
     /// One unit of the cycle: the vote, the surprise (to the sink), the learning.
-    fn step(&mut self, unit: &str, sink: &mut dyn Sink) -> Reading {
+    fn step(&mut self, unit: &str, sink: &mut dyn Sink, vote: &mut Vote) -> Reading {
         let mut r = Reading {
             chars: unit.chars().count() as u64,
             units: 1,
@@ -505,17 +517,18 @@ impl Mind {
         if id.is_some() && first.map(|f| f.1) == id {
             r.hits = 1;
         }
-        let mut excluded: Vec<u32> = Vec::new();
+        let Vote { ex, view } = vote;
+        ex.clear();
         let mut found = false;
         for &(order, key) in &chain {
-            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+            let Some((t, d)) = self.contexts.view(key, ex, view) else {
                 continue;
             };
             if d == 0 {
                 continue;
             }
             let e = self.see.escape(order, d, t);
-            if let Some((low, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
+            if let Some((low, c)) = id.and_then(|i| self.contexts.locate(view, i, ex)) {
                 sink.event(low, c, t + e);
                 self.see.update(order, d, t, false);
                 found = true;
@@ -523,14 +536,14 @@ impl Mind {
             }
             sink.event(t, e, t + e);
             self.see.update(order, d, t, true);
-            self.exclude(key, &mut excluded);
+            self.exclude(view, ex);
         }
         if !found {
-            let (t, d) = self.dictionary(&excluded);
+            let (t, d) = self.dictionary(ex);
             match id {
                 Some(i) => {
                     let low = if sink.wants_low() {
-                        self.dictionary_low(i, &excluded)
+                        self.dictionary_low(i, ex)
                     } else {
                         0
                     };
@@ -550,14 +563,15 @@ impl Mind {
     }
 
     /// Decodes one unit: the same vote as [`Mind::step`], read from the coder.
-    fn decode_unit(&mut self, dec: &mut Decoder<'_>) -> Result<String, MindError> {
+    fn decode_unit(&mut self, dec: &mut Decoder<'_>, vote: &mut Vote) -> Result<String, MindError> {
         let corrupt = || MindError("coded text is corrupt".into());
         let chain = self.chain(&self.history);
         let first = self.first_choice(&chain);
-        let mut excluded: Vec<u32> = Vec::new();
+        let Vote { ex, view } = vote;
+        ex.clear();
         let mut id = None;
         for &(order, key) in &chain {
-            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+            let Some((t, d)) = self.contexts.view(key, ex, view) else {
                 continue;
             };
             if d == 0 {
@@ -566,7 +580,7 @@ impl Mind {
             let e = self.see.escape(order, d, t);
             let x = dec.target(t + e);
             if x < t {
-                let (lid, low, c) = self.contexts.seek(key, x, &excluded).ok_or_else(corrupt)?;
+                let (lid, low, c) = self.contexts.seek(view, x, ex).ok_or_else(corrupt)?;
                 dec.consume(low, c, t + e);
                 self.see.update(order, d, t, false);
                 id = Some(lid);
@@ -574,12 +588,12 @@ impl Mind {
             }
             dec.consume(t, e, t + e);
             self.see.update(order, d, t, true);
-            self.exclude(key, &mut excluded);
+            self.exclude(view, ex);
         }
         let unit = match id {
             Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
             None => {
-                let (t, d) = self.dictionary(&excluded);
+                let (t, d) = self.dictionary(ex);
                 let mut known = None;
                 if d > 0 {
                     let x = dec.target(t + d);
@@ -588,11 +602,7 @@ impl Mind {
                         let mut adj = 0u64;
                         let i = loop {
                             let i = self.cumulative.find(x + adj) as u32;
-                            let e: u64 = excluded
-                                .iter()
-                                .filter(|&&e| e <= i)
-                                .map(|&e| u64::from(self.counts[e as usize]))
-                                .sum();
+                            let e = self.excluded_count(ex, i.saturating_add(1));
                             if e == adj {
                                 break i;
                             }
@@ -601,7 +611,7 @@ impl Mind {
                         if i as usize >= self.units.len() {
                             return Err(corrupt());
                         }
-                        let low = self.dictionary_low(i, &excluded);
+                        let low = self.dictionary_low(i, ex);
                         dec.consume(low, u64::from(self.counts[i as usize]), t + d);
                         known = Some(self.units[i as usize].clone());
                     } else {
@@ -701,24 +711,25 @@ impl Mind {
     }
 
     /// The probability of a known unit after a chain, in Q32 (integers only).
-    fn probability_q32(&self, chain: &[(i8, u64)], id: u32) -> u64 {
+    fn probability_q32(&self, chain: &[(i8, u64)], id: u32, vote: &mut Vote) -> u64 {
         let mut p: u128 = 1 << 32;
-        let mut excluded: Vec<u32> = Vec::new();
+        let Vote { ex, view } = vote;
+        ex.clear();
         for &(order, key) in chain {
-            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+            let Some((t, d)) = self.contexts.view(key, ex, view) else {
                 continue;
             };
             if d == 0 {
                 continue;
             }
             let e = self.see.escape(order, d, t);
-            if let Some((_, c)) = self.contexts.locate(key, id, &excluded) {
+            if let Some((_, c)) = self.contexts.locate(view, id, ex) {
                 return (p * u128::from(c) / u128::from(t + e)) as u64;
             }
             p = p * u128::from(e) / u128::from(t + e);
-            self.exclude(key, &mut excluded);
+            self.exclude(view, ex);
         }
-        let (t, d) = self.dictionary(&excluded);
+        let (t, d) = self.dictionary(ex);
         let c = u64::from(self.counts[id as usize]);
         if c == 0 || t + d == 0 {
             return 0;
@@ -743,10 +754,11 @@ impl Mind {
                 ids.push((id, 0, self.counts[id as usize]));
             }
         }
+        let mut vote = Vote::default();
         let mut out: Vec<(u64, Candidate)> = ids
             .into_iter()
             .map(|(id, order, c)| {
-                let p = self.probability_q32(&chain, id);
+                let p = self.probability_q32(&chain, id, &mut vote);
                 (
                     p,
                     Candidate {
@@ -788,8 +800,11 @@ impl Mind {
         (out, orders)
     }
 
-    /// Sleep: every learned score −1; links reaching 0 are deleted and leave a scar;
-    /// a context wrong more often than it was used is pruned (decision 2C).
+    /// Sleep: the scars age one generation; a context wrong more often than it was used is
+    /// pruned (decision 2C); no score is lowered, and links are deleted only when memory needs
+    /// it: above [`crate::table::FILL_HIGH`] of the records in use, the weakest go (from the
+    /// lowest score upward) until the use is at most [`crate::table::FILL_LOW`]. Each deleted
+    /// link leaves a scar.
     pub fn sleep(&mut self) -> Sleep {
         let mut s = Sleep::default();
         self.scars.sleep();
@@ -1213,17 +1228,30 @@ mod tests {
     }
 
     #[test]
-    fn sleep_deletes_weak_links_and_scars_them() {
+    fn sleep_keeps_knowledge_with_room_and_prunes_the_weakest_when_full() {
+        // With room: no link deleted, no score lowered, no scar.
         let mut m = Mind::new();
         m.read(TEXT);
-        let before = m.stats();
-        let s1 = m.sleep();
-        let s2 = m.sleep();
-        assert_eq!(s1.links_before, before.links);
-        assert!(s2.deleted > 0);
-        // Links of pruned unreliable contexts (decision 2C) leave no scar.
-        assert!(m.stats().scars <= s1.deleted + s2.deleted && m.stats().scars > 0);
-        assert!(m.stats().links < before.links);
+        let links = m.stats().links;
+        let before: Vec<_> = m.contexts.records().collect();
+        let s = m.sleep();
+        assert_eq!(s.links_before, links);
+        assert_eq!((s.deleted, s.threshold, m.stats().scars), (0, 0, 0));
+        assert_eq!(m.contexts.records().collect::<Vec<_>>(), before);
+        // Nearly full (1024 records): the weakest go, each with a scar, until there is room.
+        let mut f = Mind::with_memory(1 << 16);
+        let text: String = (0..6000u64)
+            .map(|i| format!("w{} ", (i * 7919) % 1009))
+            .collect();
+        f.learn_bulk(&text);
+        let full: Vec<_> = f.contexts.records().collect();
+        let s = f.sleep();
+        assert!(s.threshold > 0 && s.deleted > s.unreliable, "{s:?}");
+        assert!(s.used_after * 1000 <= s.records * crate::table::FILL_LOW);
+        assert!(f.stats().scars > 0 && f.stats().scars <= s.deleted);
+        assert_eq!(f.stats().links, s.links_before - s.deleted);
+        // The control that must fail: under pressure the links are not all kept.
+        assert_ne!(f.contexts.records().collect::<Vec<_>>(), full);
     }
 
     #[test]
