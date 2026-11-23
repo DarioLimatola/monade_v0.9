@@ -3,9 +3,29 @@
 //! A corpus is a folder of UTF-8 `.txt` files, one work per file. Every work goes
 //! to a split by the BLAKE3 hash of its id (its path inside the folder) modulo 10:
 //! 0–1 test (sealed: used only when the author opens it), 2 validation, 3–9 training.
-//! The mind reads the training works, then the held-out works; the surprise on the
-//! held-out works, in bits per character, is the measure (prequential: every unit
-//! is predicted before it is seen).
+//! The mind reads the training works, then is measured on the held-out works, in bits per
+//! character. The rows of the report:
+//!
+//! - `monade frozen-global`: every held-out work is measured by the same trained mind,
+//!   untouched ([`Mind::measure_frozen`], before any held-out work is read): each work starts
+//!   from the state of the trained mind, its history included (the last units of training);
+//!   the sum does not depend on the order of the works.
+//! - `monade prequential`: then the mind reads the held-out works in their fixed order,
+//!   learning ([`Mind::read`]: every unit is predicted before it is seen); the history of the
+//!   units goes on across works (no reset at a work boundary), as it does in training.
+//! - `monade cold`: a new mind on the held-out text alone, written as real bytes by the range
+//!   coder and decoded back by another new mind.
+//! - `plain PPM` and the compressors (`gzip -9`, `xz -9e`, `zstd -19`, `PPMd (7-Zip)`): cold,
+//!   on the same held-out text.
+//! - `PPMd conditional` (and `xz conditional` when the training fits the 64 MiB window of
+//!   `xz -9e`): the compressor sees the same training text as the mind (the same works, in the
+//!   same order, the same `--limit`): (size of training + held-out) − (size of training),
+//!   over the held-out characters. Not measured from a loaded mind (`--mind`).
+//!
+//! Text policy: a work is decoded as UTF-8; every invalid sequence is replaced by U+FFFD and
+//! counted (the report gives the counts: 0 on a clean corpus). The held-out works are joined
+//! as they are, in their fixed order, without separator: the cold rows (monade cold, plain PPM,
+//! compressors) all measure these same bytes.
 //!
 //! With [`Settings::mind`] the bench starts from a saved mind (made by `learn`) instead of
 //! training one: the held-out measure is the same, with the same fingerprint, and the loaded
@@ -101,8 +121,24 @@ pub fn is_text(p: &Path) -> bool {
     name.ends_with(".txt") || name.ends_with(".txt.zst")
 }
 
-/// The text of a work (decompressed if `.zst`; invalid UTF-8 replaced).
-pub fn read_text(p: &Path) -> std::io::Result<String> {
+/// Decodes UTF-8: every invalid sequence becomes U+FFFD (as `String::from_utf8_lossy`);
+/// returns the text and the number of sequences replaced.
+pub fn decode_text(raw: &[u8]) -> (String, u64) {
+    let mut text = String::with_capacity(raw.len());
+    let mut replaced = 0;
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+            replaced += 1;
+        }
+    }
+    (text, replaced)
+}
+
+/// The text of a work (decompressed if `.zst`) and the number of invalid UTF-8 sequences
+/// replaced by U+FFFD ([`decode_text`]).
+pub fn read_text_counted(p: &Path) -> std::io::Result<(String, u64)> {
     let bytes = std::fs::read(p)?;
     let raw = if p.to_string_lossy().ends_with(".zst") {
         let mut d = ruzstd::decoding::StreamingDecoder::new(bytes.as_slice()).map_err(|e| {
@@ -117,12 +153,20 @@ pub fn read_text(p: &Path) -> std::io::Result<String> {
     } else {
         bytes
     };
-    Ok(String::from_utf8_lossy(&raw).into_owned())
+    Ok(decode_text(&raw))
 }
+
+/// The text of a work (decompressed if `.zst`; invalid UTF-8 replaced by U+FFFD).
+pub fn read_text(p: &Path) -> std::io::Result<String> {
+    read_text_counted(p).map(|(t, _)| t)
+}
+
+/// A work read by [`prefetch`]: its id, its text, the invalid UTF-8 sequences replaced.
+pub type Loaded = (String, String, u64);
 
 /// Reads and decompresses works ahead, in a thread of its own, in the given order: the mind
 /// never waits for the disk. Dropping the receiver stops the reader.
-pub fn prefetch(works: &[&Work]) -> std::sync::mpsc::Receiver<std::io::Result<(String, String)>> {
+pub fn prefetch(works: &[&Work]) -> std::sync::mpsc::Receiver<std::io::Result<Loaded>> {
     let list: Vec<(String, PathBuf)> = works
         .iter()
         .map(|w| (w.id.clone(), w.path.clone()))
@@ -130,7 +174,7 @@ pub fn prefetch(works: &[&Work]) -> std::sync::mpsc::Receiver<std::io::Result<(S
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     std::thread::spawn(move || {
         for (id, path) in list {
-            let item = read_text(&path).map(|t| (id, t));
+            let item = read_text_counted(&path).map(|(t, n)| (id, t, n));
             if tx.send(item).is_err() {
                 break;
             }
@@ -235,6 +279,16 @@ pub fn training(all: &[Work]) -> Vec<&Work> {
     t
 }
 
+/// The 7-Zip programs tried, in order.
+const SEVEN_ZIP: [&str; 4] = ["7z", "7za", "7zz", r"C:\Program Files\7-Zip\7z.exe"];
+
+/// The 7-Zip settings of the cold `PPMd (7-Zip)` row, as printed.
+const PPMD_COLD: &str = "-m0=PPMd -mx=9: order 32, memory chosen by 7-Zip for the file";
+
+/// The window of `xz -9e` (its dictionary): the conditional xz row is measured only when the
+/// training text fits in it.
+const XZ_WINDOW: u64 = 64 << 20;
+
 /// Bytes written by an external compressor, if it is installed.
 fn external(name: &str, input: &Path) -> Option<u64> {
     let tmp = std::env::temp_dir().join(format!("monade-bench-{}.7z", std::process::id()));
@@ -254,7 +308,7 @@ fn external(name: &str, input: &Path) -> Option<u64> {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| o.stdout.len() as u64),
-        _ => ["7z", "7za", r"C:\Program Files\7-Zip\7z.exe"]
+        _ => SEVEN_ZIP
             .iter()
             .find_map(|exe| {
                 std::process::Command::new(exe)
@@ -270,6 +324,134 @@ fn external(name: &str, input: &Path) -> Option<u64> {
     };
     let _ = std::fs::remove_file(&tmp);
     out
+}
+
+/// Writes the training works (read again from disk, in the order the mind read them), then
+/// `held` if given.
+fn feed(w: &mut dyn std::io::Write, train: &[&Work], held: Option<&str>) -> std::io::Result<()> {
+    for item in prefetch(train) {
+        let (_, text, _) = item?;
+        w.write_all(text.as_bytes())?;
+    }
+    if let Some(h) = held {
+        w.write_all(h.as_bytes())?;
+    }
+    w.flush()
+}
+
+/// A compressor of the conditional rows: it reads its standard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piped {
+    /// 7-Zip PPMd, order 32, with this many MB of memory; it writes an archive.
+    Ppmd(u64),
+    /// `xz -9e`, one thread; it writes to its standard output.
+    Xz,
+}
+
+/// Bytes written by a compressor fed by [`feed`]; `Err("not installed")` when no program
+/// of it starts, `Err("failed")` when it stops with an error.
+fn piped(kind: Piped, train: &[&Work], held: Option<&str>) -> Result<u64, &'static str> {
+    use std::process::{Command, Stdio};
+    let tmp = std::env::temp_dir().join(format!("monade-cond-{}.7z", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let commands: Vec<Command> = match kind {
+        Piped::Ppmd(mb) => SEVEN_ZIP
+            .iter()
+            .map(|exe| {
+                let mut c = Command::new(exe);
+                c.args([
+                    "a",
+                    "-t7z",
+                    &format!("-m0=PPMd:mem={mb}m:o=32"),
+                    "-bd",
+                    "-y",
+                    "-si",
+                ])
+                .arg(&tmp)
+                .stdout(Stdio::null());
+                c
+            })
+            .collect(),
+        Piped::Xz => {
+            let mut c = Command::new("xz");
+            c.args(["-9e", "-c", "-T1"]).stdout(Stdio::piped());
+            vec![c]
+        }
+    };
+    let mut child = commands
+        .into_iter()
+        .find_map(|mut c| c.stdin(Stdio::piped()).stderr(Stdio::null()).spawn().ok())
+        .ok_or("not installed")?;
+    let out = child.stdout.take();
+    let counter = std::thread::spawn(move || {
+        out.map_or(Ok(0), |mut o| std::io::copy(&mut o, &mut std::io::sink()))
+    });
+    // Standard input is closed at the end of this statement: the compressor ends.
+    let fed = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut i| feed(&mut i, train, held));
+    let ok = child.wait().is_ok_and(|st| st.success());
+    let counted = counter.join().ok().and_then(Result::ok);
+    let size = match kind {
+        Piped::Ppmd(_) => std::fs::metadata(&tmp).ok().map(|m| m.len()),
+        Piped::Xz => counted,
+    };
+    let _ = std::fs::remove_file(&tmp);
+    match (fed, ok, size) {
+        (Ok(()), true, Some(n)) => Ok(n),
+        _ => Err("failed"),
+    }
+}
+
+/// The conditional size of `held` after `train`, in bytes: (training + held-out) − training.
+/// The two xz runs go side by side (about 0.7 GB each); the two PPMd runs one after the other
+/// (each takes the memory of the table).
+fn conditional(kind: Piped, train: &[&Work], held: &str) -> Result<u64, &'static str> {
+    let (alone, both) = match kind {
+        Piped::Xz => std::thread::scope(|sc| {
+            let alone = sc.spawn(|| piped(kind, train, None));
+            let both = piped(kind, train, Some(held));
+            (alone.join().unwrap_or(Err("failed")), both)
+        }),
+        Piped::Ppmd(_) => (piped(kind, train, None), piped(kind, train, Some(held))),
+    };
+    Ok(both?.saturating_sub(alone?))
+}
+
+/// The memory of the conditional PPMd, in MB: the table of the trained mind (the same budget),
+/// at most 4095 MB (the largest 7-Zip accepts).
+fn ppmd_memory_mb(memory: u64) -> u64 {
+    (memory >> 20).clamp(1, 4095)
+}
+
+/// The peak resident memory of this process in MB, where the system gives it without new
+/// dependencies (Linux: `VmHWM` in `/proc/self/status`); none elsewhere (Windows).
+fn peak_rss_mb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb >> 10)
+}
+
+/// The frozen-global measure: every text measured by the same mind, untouched (each starts
+/// from the state of `mind`); the sum does not depend on the order of the texts.
+pub fn frozen_global(mind: &Mind, texts: &[&str]) -> Reading {
+    texts.iter().fold(Reading::default(), |mut sum, t| {
+        let r = mind.measure_frozen(t);
+        sum.chars += r.chars;
+        sum.units += r.units;
+        sum.novel += r.novel;
+        sum.hits += r.hits;
+        sum.cost_q16 += r.cost_q16;
+        sum
+    })
 }
 
 fn milli(bits_x1000: u128, chars: u64) -> u64 {
@@ -339,11 +521,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         Some(line) => eprintln!("bench: {line}"),
         None => eprintln!("bench: training start"),
     }
-    for item in prefetch(&train_works) {
+    let mut learned: Vec<&Work> = Vec::new();
+    let mut train_replaced = 0u64;
+    for (item, w) in prefetch(&train_works).into_iter().zip(&train_works) {
         if s.limit.is_some_and(|l| read_bytes >= l) {
             break;
         }
-        let (_, text) = item?;
+        let (_, text, replaced) = item?;
+        learned.push(w);
+        train_replaced += replaced;
         read_bytes += text.len() as u64;
         let r = mind.learn_bulk(&text);
         n_train += 1;
@@ -370,42 +556,50 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let train_ms = start.elapsed().as_millis();
     eprintln!("bench: training complete in {} ms", train_ms);
 
-    let mut eval = Reading::default();
-    let mut frozen = Reading::default();
-    let mut eval_bytes = Vec::new();
-    let mut n_eval = 0;
-    let start = Instant::now();
-    eprintln!("bench: held-out measure start");
     // The frozen benchmark: held-out works in a fixed order, up to a fixed size, and a fingerprint
     // of exactly what was measured (the same fingerprint = the same bytes = comparable numbers).
+    // The works are joined as they are, without separator: `held_text` is what every cold row
+    // measures; `bounds` cut it back into works.
     let mut held_works: Vec<&Work> = all.iter().filter(|w| split(w.bucket) == held).collect();
     held_works.sort_by_key(|w| *blake3::hash(format!("held {}", w.id).as_bytes()).as_bytes());
     let mut print = blake3::Hasher::new();
+    let mut held_text = String::new();
+    let mut bounds = vec![0usize];
+    let mut held_replaced = 0u64;
     for w in held_works {
-        if eval_bytes.len() as u64 >= s.held {
+        if held_text.len() as u64 >= s.held {
             break;
         }
-        let text = read_text(&w.path)?;
+        let (text, replaced) = read_text_counted(&w.path)?;
+        held_replaced += replaced;
         print.update(w.id.as_bytes());
         print.update(blake3::hash(text.as_bytes()).as_bytes());
-        let f = mind.measure_frozen(&text);
-        frozen.chars += f.chars;
-        frozen.cost_q16 += f.cost_q16;
-        let r = mind.read(&text);
-        n_eval += 1;
+        held_text.push_str(&text);
+        bounds.push(held_text.len());
+    }
+    let texts: Vec<&str> = bounds.windows(2).map(|b| &held_text[b[0]..b[1]]).collect();
+    let n_eval = texts.len();
+    let fingerprint = print.finalize().to_hex()[..16].to_string();
+    // Frozen-global first, by the trained mind untouched; then prequential, learning.
+    eprintln!("bench: held-out measure start (frozen-global)");
+    let start = Instant::now();
+    let frozen = frozen_global(&mind, &texts);
+    let frozen_ms = start.elapsed().as_millis();
+    eprintln!("bench: frozen-global complete in {frozen_ms} ms; prequential start");
+    let start = Instant::now();
+    let mut eval = Reading::default();
+    for text in &texts {
+        let r = mind.read(text);
         eval.chars += r.chars;
         eval.units += r.units;
         eval.novel += r.novel;
         eval.hits += r.hits;
         eval.cost_q16 += r.cost_q16;
-        eval_bytes.extend_from_slice(text.as_bytes());
     }
     let eval_ms = start.elapsed().as_millis();
-    eprintln!("bench: held-out measure complete in {} ms", eval_ms);
-    let fingerprint = print.finalize().to_hex()[..16].to_string();
+    eprintln!("bench: prequential complete in {eval_ms} ms");
     // Cold: a new mind writes the held-out works as real bits; another new mind decodes them;
     // the plain PPM measures the same text at the same time, in its own thread.
-    let held_text = String::from_utf8_lossy(&eval_bytes).into_owned();
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
     let near = s.near;
     eprintln!("bench: cold PPM and encode/decode start");
@@ -433,11 +627,10 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let ppm = milli((u128::from(ppm_q16) * 1000) >> 16, eval.chars);
     eprintln!("bench: gzip start");
     let mut gz = GzEncoder::new(Vec::new(), Compression::best());
-    gz.write_all(&eval_bytes)?;
+    gz.write_all(held_text.as_bytes())?;
     let gz_len = gz.finish()?.len() as u64;
     eprintln!("bench: gzip complete");
     let gzip = milli(u128::from(gz_len) * 8000, eval.chars);
-    let model = eval.milli_bpc();
     let st = mind.stats();
 
     let mut out = String::new();
@@ -447,7 +640,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         env!("CARGO_PKG_VERSION"),
         dir.display()
     );
-    match from_mind {
+    match &from_mind {
         Some(line) => {
             let _ = writeln!(out, "{line}");
         }
@@ -464,68 +657,135 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     }
     let _ = writeln!(
         out,
-        "{held:<11} {n_eval} works · {} characters · {} units ({} new) · first choice right {}‰ · {} s\nbenchmark   fingerprint {fingerprint} (the same fingerprint means the same held-out bytes: numbers compare)",
+        "{held:<11} {n_eval} works · {} characters · {} units ({} new) · first choice right {}‰ · frozen-global {} s · prequential {} s\nbenchmark   fingerprint {fingerprint} (the same fingerprint means the same held-out bytes: numbers compare)",
         eval.chars,
         eval.units,
         eval.novel,
         (eval.hits * 1000).checked_div(eval.units).unwrap_or(0),
+        frozen_ms / 1000,
         eval_ms / 1000
     );
+    let _ = writeln!(
+        out,
+        "text        UTF-8; invalid sequences replaced by U+FFFD and counted: training {}, {held} {held_replaced} (0 on a clean corpus); held-out works joined as they are, no separator: the same bytes for every cold row",
+        if from_mind.is_some() {
+            "not read".to_string()
+        } else {
+            train_replaced.to_string()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "boundaries  frozen-global: every held-out work starts from the trained mind, untouched (its history: the last units of training); prequential: works read in order, learning, the history goes on across works (as in training); cold: the held-out works as one text"
+    );
+    let _ = writeln!(
+        out,
+        "memory      table {} MB (trained mind) · cold minds {} MB each, one at a time · {}",
+        mind.memory_bytes() >> 20,
+        cold_bytes >> 20,
+        peak_rss_mb().map_or("peak RSS not measured".to_string(), |mb| format!(
+            "peak RSS {mb} MB (VmHWM)"
+        ))
+    );
     let _ = writeln!(out, "\nbits per character on {held} (lower is better)");
-    let _ = writeln!(
-        out,
-        "  monade      {}  (after training, learning while it reads)",
-        fmt_milli(model)
+    let mut row = |name: &str, value: String, note: &str| {
+        let _ = writeln!(out, "  {name:<20} {value}{note}");
+    };
+    row(
+        "monade frozen-global",
+        fmt_milli(frozen.milli_bpc()),
+        "  (the trained mind, untouched: every work measured alone, learning nothing)",
     );
-    let _ = writeln!(
-        out,
-        "  monade fro. {}  (after training, frozen: it learns nothing while it reads)",
-        fmt_milli(frozen.milli_bpc())
+    row(
+        "monade prequential",
+        fmt_milli(eval.milli_bpc()),
+        "  (the trained mind reads the works in order, learning: each unit predicted before it is seen)",
     );
-    let _ = writeln!(
-        out,
-        "  monade cold {}  (a new mind, held-out works only: real bytes, decoded {}; measured {})",
+    row(
+        "monade cold",
         fmt_milli(cold_real),
-        if decoded { "identical" } else { "DIFFERENT" },
-        fmt_milli(cold.milli_bpc())
+        &format!(
+            "  (a new mind, held-out text only: real bytes, decoded {}; measured {})",
+            if decoded { "identical" } else { "DIFFERENT" },
+            fmt_milli(cold.milli_bpc())
+        ),
     );
-    let _ = writeln!(
-        out,
-        "  plain PPM   {}  (same units and contexts, counts only, cold: the Skeptic's baseline)",
-        fmt_milli(ppm)
+    row(
+        "plain PPM",
+        fmt_milli(ppm),
+        "  (same units and contexts, counts only, cold: the Skeptic's baseline)",
     );
-    let _ = writeln!(out, "  gzip -9     {}", fmt_milli(gzip));
+    row("gzip -9", fmt_milli(gzip), "");
     let held_file = std::env::temp_dir().join(format!("monade-held-{}.txt", std::process::id()));
-    std::fs::write(&held_file, &eval_bytes)?;
+    std::fs::write(&held_file, held_text.as_bytes())?;
     for name in ["xz -9e", "zstd -19", "PPMd (7-Zip)"] {
         eprintln!("bench: {} start", name);
+        let note = if name == "PPMd (7-Zip)" {
+            format!("  ({PPMD_COLD})")
+        } else {
+            String::new()
+        };
         match external(name, &held_file) {
-            Some(n) => {
-                let _ = writeln!(
-                    out,
-                    "  {name:<11} {}",
-                    fmt_milli(milli(u128::from(n) * 8000, eval.chars))
-                );
-            }
-            None => {
-                let _ = writeln!(out, "  {name:<11} not installed");
-            }
+            Some(n) => row(
+                name,
+                fmt_milli(milli(u128::from(n) * 8000, eval.chars)),
+                &note,
+            ),
+            None => row(name, "not installed".into(), ""),
         }
     }
     let _ = std::fs::remove_file(&held_file);
-    let _ = writeln!(
-        out,
-        "  verdict     {}",
-        if eval.chars == 0 {
-            "no held-out works"
-        } else if !decoded {
-            "ERROR: the coded text did not decode"
-        } else if cold_real < gzip {
-            "monade cold beats gzip"
-        } else {
-            "gzip beats monade cold"
+    // Conditional: the compressor sees the same training text as the mind.
+    let learned_mb = read_bytes >> 20;
+    let mb = ppmd_memory_mb(s.memory);
+    let pairs = [
+        (
+            "PPMd conditional",
+            Piped::Ppmd(mb),
+            format!("7-Zip -m0=PPMd:mem={mb}m:o=32 -si"),
+        ),
+        ("xz conditional", Piped::Xz, "xz -9e -T1".to_string()),
+    ];
+    for (name, kind, settings) in pairs {
+        if from_mind.is_some() {
+            row(
+                name,
+                "not measured".into(),
+                "  (mind loaded: its training text is not read)",
+            );
+            continue;
         }
-    );
+        if kind == Piped::Xz && read_bytes > XZ_WINDOW {
+            row(
+                name,
+                "skipped".into(),
+                "  (the training is larger than the 64 MiB window of xz -9e)",
+            );
+            continue;
+        }
+        eprintln!("bench: {name} start");
+        let t = Instant::now();
+        let size = conditional(kind, &learned, &held_text);
+        eprintln!("bench: {name} complete in {} ms", t.elapsed().as_millis());
+        match size {
+            Ok(n) => row(
+                name,
+                fmt_milli(milli(u128::from(n) * 8000, eval.chars)),
+                &format!("  ({settings}: (training + {held}) − training; the {n_train} works, {learned_mb} MB, the mind learned)"),
+            ),
+            Err(why) => row(name, why.into(), &format!("  ({settings})")),
+        }
+    }
+    let verdict = if eval.chars == 0 {
+        "no held-out works"
+    } else if !decoded {
+        "ERROR: the coded text did not decode"
+    } else if cold_real < gzip {
+        "monade cold beats gzip"
+    } else {
+        "gzip beats monade cold"
+    };
+    row("verdict", verdict.into(), "");
     let _ = writeln!(
         out,
         "\nmind: {} units · {} contexts · {} links · {} scars",
@@ -622,6 +882,11 @@ mod tests {
         let before = crate::mindstore::current(&saved);
         let (out, _) = run(&corpus, &s(Some(saved.clone()))).unwrap();
         assert!(out.contains("training    none, mind from"), "{out}");
+        assert!(out.contains("training not read, validation 0"), "{out}");
+        assert!(
+            out.contains("PPMd conditional     not measured  (mind loaded"),
+            "{out}"
+        );
         assert!(out.contains("decoded identical"), "{out}");
         // The same held-out works as a bench that trains: the same fingerprint.
         let (trained, _) = run(&corpus, &s(None)).unwrap();
@@ -668,11 +933,117 @@ mod tests {
         };
         let (out, _) = run(&d, &s).unwrap();
         assert!(out.contains("verdict"), "{out}");
+        for row in [
+            "monade frozen-global ",
+            "monade prequential ",
+            "monade cold ",
+            "PPMd conditional ",
+            "xz conditional ",
+            "boundaries  frozen-global: every held-out work starts from the trained mind",
+            "invalid sequences replaced by U+FFFD and counted: training 0, validation 0",
+            "memory      table ",
+        ] {
+            assert!(out.contains(row), "{row}\n{out}");
+        }
         assert!(out.contains("decoded identical"), "{out}");
         assert!(
             out.contains("plain PPM") && out.contains("fingerprint"),
             "{out}"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_and_counted() {
+        let raw = b"ab\xffc\xfe\xfd\xe2\x82 \xc3\xa8";
+        let (text, replaced) = decode_text(raw);
+        assert_eq!(text, String::from_utf8_lossy(raw));
+        assert_eq!(text, "ab\u{fffd}c\u{fffd}\u{fffd}\u{fffd} è");
+        assert_eq!(replaced, 4);
+        // A U+FFFD already in the text is not a replacement.
+        assert_eq!(decode_text("x\u{fffd}".as_bytes()), ("x\u{fffd}".into(), 0));
+        let d = std::env::temp_dir().join(format!("monade-bench-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), raw).unwrap();
+        assert_eq!(read_text_counted(&d.join("a.txt")).unwrap(), (text, 4));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn xz_conditional_when_installed() {
+        // (training + held-out) − training; with no training, the held-out text alone.
+        match conditional(Piped::Xz, &[], "abcabcabc") {
+            Ok(n) => assert!(n > 0 && n < 64, "{n}"),
+            Err(why) => assert_eq!(why, "not installed"),
+        }
+        assert_eq!(ppmd_memory_mb(1 << 30), 1024);
+        assert_eq!(ppmd_memory_mb(6 << 30), 4095);
+        assert_eq!(ppmd_memory_mb(64 << 20), 64);
+    }
+
+    #[test]
+    fn frozen_global_is_one_untouched_mind() {
+        // The held-out works share a sentence that training never shows: a mind that learned
+        // the earlier works would measure the later ones better. Frozen-global must not.
+        let d = std::env::temp_dir().join(format!("monade-bench-frozen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let line = "Nel mezzo del cammin di nostra vita mi ritrovai per una selva oscura.\n";
+        let secret = "Tanto gentile e tanto onesta pare la donna mia quand'ella altrui saluta.\n";
+        for i in 0..40 {
+            let id = format!("w{i}.txt");
+            let mut text = line.repeat(3);
+            if split(bucket(&id)) != "training" {
+                text.push_str(&secret.repeat(2));
+            }
+            std::fs::write(d.join(&id), text).unwrap();
+        }
+        let s = Settings {
+            unseal: false,
+            sleep_every: None,
+            limit: None,
+            near: 0,
+            memory: 64 << 20,
+            held: HELD_DEFAULT,
+            mind: None,
+        };
+        let (out, _) = run(&d, &s).unwrap();
+        let all = works(&d).unwrap();
+        let trained = || {
+            let mut m = Mind::with_memory(64 << 20);
+            for w in training(&all) {
+                m.learn_bulk(&read_text(&w.path).unwrap());
+            }
+            m
+        };
+        let held: Vec<String> = all
+            .iter()
+            .filter(|w| split(w.bucket) == "validation")
+            .map(|w| read_text(&w.path).unwrap())
+            .collect();
+        assert!(held.len() >= 2, "{}", held.len());
+        let texts: Vec<&str> = held.iter().map(String::as_str).collect();
+        let m = trained();
+        let global = frozen_global(&m, &texts);
+        // The order of the works does not matter, and the mind is untouched.
+        let reversed: Vec<&str> = texts.iter().rev().copied().collect();
+        assert_eq!(frozen_global(&m, &reversed).cost_q16, global.cost_q16);
+        assert!(
+            out.contains(&format!(
+                "monade frozen-global {}",
+                fmt_milli(global.milli_bpc())
+            )),
+            "{out}"
+        );
+        // The old row (frozen per work, then read) measured later works with a mind that had
+        // learned the earlier ones: lower, and wrong.
+        let mut m = trained();
+        let per_work = texts.iter().fold(0u64, |sum, t| {
+            let f = m.measure_frozen(t).cost_q16;
+            m.read(t);
+            sum + f
+        });
+        assert!(per_work < global.cost_q16, "{per_work} {}", global.cost_q16);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
