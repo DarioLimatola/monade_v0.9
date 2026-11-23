@@ -1,0 +1,12 @@
+/target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/foundations
+
+/mind/
+/corpus/
+*.csv
+/runs/
+/tools/.venv/
+__pycache__/

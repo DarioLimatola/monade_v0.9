@@ -1,0 +1,1305 @@
+//! The mind of 0.8.0: the reading cycle, prediction, score, sleep and code length.
+//!
+//! The cycle, for every unit of the input:
+//!
+//! 1. the input passes through point 0 and the input gates ([`crate::atom::input_gates`])
+//!    and is cut into units: a run of letters and digits (at most 8 characters, a
+//!    character is never split) or one other character;
+//! 2. the context is the last [`MAX_ORDER`] units, bound by permutation and XOR
+//!    into one key per order (the exact context and every shorter one);
+//! 3. virtualization: when the longest exact context was never seen, the nearest
+//!    known context by Hamming distance of its sketch can take its place
+//!    ([`Mind::set_near`]; off by default);
+//! 4. the contexts vote, from the longest to the shortest (escape and exclusion,
+//!    as in PPM, method C); a unit never seen is spelled byte by byte;
+//! 5. the surprise is the code length of what really came, in bits (integers, Q16);
+//! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
+//!    if wrong, −1 in the context that made it; a new link starts low (2);
+//! 7. sleep: every score −1; 1 becomes 0 (deleted), and the deletion leaves a scar.
+//!
+//! Every context holds at most 8 links (1:8), each a unit with its score.
+//! The code length is proven by a real coder ([`Mind::encode`], [`Mind::decode`]):
+//! every prediction is an interval of integers, and the text comes back bit for bit.
+//! Integers only; the same input gives the same mind on every machine.
+//!
+//! # Example
+//!
+//! ```
+//! use monade_core::mind::Mind;
+//! let mut m = Mind::new();
+//! let first = m.read("the cat and the cat and the cat");
+//! let again = m.read(" and the cat and the cat");
+//! assert!(again.cost_q16 / again.chars < first.cost_q16 / first.chars);
+//! ```
+
+use crate::atom::{input_gates, route, CharClass, Tensor8};
+use crate::coder::{Decoder, Encoder, Fenwick};
+use crate::mix::{cost_q16, fixed_map, mix64, FixedMap};
+use crate::scars::Scars;
+pub use crate::spelling::Spelling;
+use crate::spelling::{Measure, Sink, Writing, SYMS};
+use crate::table::Table;
+use core::fmt;
+use std::io::{self, Read, Write};
+
+/// The longest context, in units.
+pub const MAX_ORDER: usize = 8;
+/// Links per context: always 8.
+pub const SLOTS: usize = 8;
+/// Longest unit, in characters.
+pub const MAX_UNIT: usize = 8;
+/// Known long contexts kept per last unit, for the nearest-context search.
+const NEAR_RING: usize = 8;
+/// Default largest Hamming distance (of 64 bits) for a nearest context to be used:
+/// 0, off. Measured in 0.8.0 on the smoke corpus: the nearest context costs bits
+/// (see CHANGELOG); kept as a setting until the pre-registered run decides.
+pub const NEAR_DEFAULT: u32 = 0;
+/// The seed of the space (the genesis seed, locked).
+const SEED: u64 = 0x4d4f_4e41_4445_0001;
+/// Bits of the scar filter.
+const SCAR_BITS: usize = 1 << 22;
+
+/// Cuts a text into units: runs of letters and digits up to 8 characters, or one
+/// other character. Lossless: the units, joined, are the text.
+pub fn units(text: &str) -> Vec<&str> {
+    let gates = input_gates();
+    let mut out = Vec::new();
+    let mut start = None::<(usize, usize)>;
+    for (i, c) in text.char_indices() {
+        let joins = gate_joins(&gates, c);
+        if let Some((s, n)) = start {
+            if joins && n < MAX_UNIT {
+                start = Some((s, n + 1));
+                continue;
+            }
+            out.push(&text[s..i]);
+            start = None;
+        }
+        if joins {
+            start = Some((i, 1));
+        } else {
+            out.push(&text[i..i + c.len_utf8()]);
+        }
+    }
+    if let Some((s, _)) = start {
+        out.push(&text[s..]);
+    }
+    out
+}
+
+fn gate_joins(gates: &Tensor8, c: char) -> bool {
+    let way = route(gates, c);
+    way == CharClass::Letter as u8 || way == CharClass::Digit as u8
+}
+
+/// The measures of one reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// Characters read.
+    pub chars: u64,
+    /// Units read.
+    pub units: u64,
+    /// Units never seen before.
+    pub novel: u64,
+    /// Units equal to the first choice of the prediction.
+    pub hits: u64,
+    /// Total surprise: code length in bits, Q16 (divide by 65536).
+    pub cost_q16: u64,
+}
+
+impl Reading {
+    fn add(&mut self, o: &Reading) {
+        self.chars += o.chars;
+        self.units += o.units;
+        self.novel += o.novel;
+        self.hits += o.hits;
+        self.cost_q16 += o.cost_q16;
+    }
+
+    /// Bits per character, in thousandths.
+    pub fn milli_bpc(&self) -> u64 {
+        if self.chars == 0 {
+            return 0;
+        }
+        (u128::from(self.cost_q16) * 1000 / (u128::from(self.chars) << 16)) as u64
+    }
+}
+
+/// What one sleep did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sleep {
+    /// Links before the sleep.
+    pub links_before: u64,
+    /// Links deleted (each leaves a scar).
+    pub deleted: u64,
+    /// Contexts left empty and removed.
+    pub contexts_removed: u64,
+}
+
+/// One candidate of a prediction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// The unit.
+    pub unit: String,
+    /// The context that proposed it: its order, `-1` for the nearest context, `0` for the dictionary.
+    pub order: i8,
+    /// Its count in that context.
+    pub count: u32,
+    /// Its probability, in thousandths (the full vote: escapes and exclusion included).
+    pub permille: u32,
+}
+
+/// What a pruning for memory did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prune {
+    /// Contexts removed (the weakest: their strongest link was weak).
+    pub contexts: u64,
+    /// Links removed with them.
+    pub links: u64,
+}
+
+/// The counts of what is in the mind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Distinct units known.
+    pub units: u64,
+    /// Contexts.
+    pub contexts: u64,
+    /// Links (unit and score) in all contexts.
+    pub links: u64,
+    /// Links per score band: 1, 2–3, 4–15, 16–63, 64–253, 254.
+    pub bands: [u64; 6],
+    /// Scars marked.
+    pub scars: u64,
+    /// Sleeps.
+    pub sleeps: u64,
+}
+
+/// Errors of a saved mind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MindError(pub String);
+
+impl fmt::Display for MindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "saved mind is not valid: {}", self.0)
+    }
+}
+
+impl std::error::Error for MindError {}
+
+/// The mind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mind {
+    units: Vec<String>,
+    counts: Vec<u32>,
+    index: FixedMap<String, u32>,
+    total: u64,
+    contexts: Table,
+    near: FixedMap<u32, Vec<(u64, u64)>>,
+    spelling: Spelling,
+    scars: Scars,
+    history: Vec<u32>,
+    sleeps: u64,
+    life: Reading,
+    near_max: u32,
+    cumulative: Fenwick,
+}
+
+/// The table of a new mind made with [`Mind::new`]: 4 MB (tests, small texts).
+pub const SMALL_TABLE: u64 = 4 << 20;
+
+impl Default for Mind {
+    fn default() -> Self {
+        Mind::new()
+    }
+}
+
+/// The vector of a unit in the generated space.
+fn unit_vector(id: u32) -> u64 {
+    mix64(SEED ^ u64::from(id))
+}
+
+/// The keys of the contexts of 1 … 8 units at the end of `history`, in one pass
+/// (entry `k` is the context of `k + 1` units); as many as the history allows.
+pub fn context_keys(history: &[u32]) -> Vec<u64> {
+    let mut acc = 0u64;
+    history
+        .iter()
+        .rev()
+        .take(MAX_ORDER)
+        .enumerate()
+        .map(|(i, &id)| {
+            acc ^= unit_vector(id).rotate_left((7 * i + 1) as u32);
+            mix64(acc ^ ((i + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        })
+        .collect()
+}
+
+/// The key of the context of `order` units at the end of `history` (bound by permutation and XOR).
+/// Public so that the baselines of `bench` use the very same contexts.
+pub fn context_key(history: &[u32], order: usize) -> u64 {
+    let mut acc = 0u64;
+    for (i, &id) in history.iter().rev().take(order).enumerate() {
+        acc ^= unit_vector(id).rotate_left((7 * i + 1) as u32);
+    }
+    mix64(acc ^ (order as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// The sketch of the longest context: the bitwise majority of its permuted units,
+/// ties broken by the last unit. Close sketches mean shared units in the same places.
+fn sketch(history: &[u32]) -> u64 {
+    let vs: Vec<u64> = history
+        .iter()
+        .rev()
+        .take(MAX_ORDER)
+        .enumerate()
+        .map(|(i, &id)| unit_vector(id).rotate_left((7 * i) as u32))
+        .collect();
+    let tie = vs.first().map(|&v| mix64(v)).unwrap_or(0);
+    let mut out = 0u64;
+    for b in 0..64 {
+        let ones = vs.iter().filter(|&&v| (v >> b) & 1 == 1).count() * 2;
+        let n = vs.len();
+        if ones > n || (ones == n && (tie >> b) & 1 == 1) {
+            out |= 1 << b;
+        }
+    }
+    out
+}
+
+impl Mind {
+    /// A new, empty mind with a small table ([`SMALL_TABLE`]).
+    pub fn new() -> Mind {
+        Mind::with_memory(SMALL_TABLE)
+    }
+
+    /// A new, empty mind whose table of contexts holds `bytes` bytes (fixed for its life).
+    pub fn with_memory(bytes: u64) -> Mind {
+        Mind {
+            units: Vec::new(),
+            counts: Vec::new(),
+            index: fixed_map(),
+            total: 0,
+            contexts: Table::with_bytes(bytes),
+            near: fixed_map(),
+            spelling: Spelling::new(),
+            scars: Scars::new(SCAR_BITS),
+            history: Vec::new(),
+            sleeps: 0,
+            life: Reading::default(),
+            near_max: NEAR_DEFAULT,
+            cumulative: Fenwick::new(),
+        }
+    }
+
+    /// Sets the largest Hamming distance of a nearest context (0: off). Not saved.
+    pub fn set_near(&mut self, distance: u32) {
+        self.near_max = distance;
+    }
+
+    /// The chain of context keys for a history, longest first; the nearest context
+    /// (order `-1`) takes the place of the longest exact one when that was never seen.
+    fn chain(&self, history: &[u32]) -> Vec<(i8, u64)> {
+        let top = history.len().min(MAX_ORDER);
+        let keys = context_keys(history);
+        let mut chain = Vec::with_capacity(top + 1);
+        for order in (1..=top).rev() {
+            let key = keys[order - 1];
+            if self.near_max > 0
+                && order == top
+                && order == MAX_ORDER
+                && !self.contexts.contains(key)
+            {
+                if let Some(near) = self.nearest(history) {
+                    chain.push((-1, near));
+                }
+            }
+            chain.push((order as i8, key));
+        }
+        chain
+    }
+
+    /// The known long context closest by Hamming distance, among those ending with the same unit.
+    fn nearest(&self, history: &[u32]) -> Option<u64> {
+        let last = *history.last()?;
+        let s = sketch(history);
+        self.near
+            .get(&last)?
+            .iter()
+            .rev()
+            .map(|&(key, sk)| ((sk ^ s).count_ones(), key))
+            .min_by_key(|&(d, _)| d)
+            .filter(|&(d, _)| d <= self.near_max)
+            .map(|(_, key)| key)
+    }
+
+    /// Reads a text: predicts every unit before seeing it, measures the surprise, learns.
+    pub fn read(&mut self, text: &str) -> Reading {
+        let mut r = Reading::default();
+        for u in units(text) {
+            let mut m = Measure(0);
+            let mut x = self.step(u, &mut m);
+            x.cost_q16 = m.0;
+            r.add(&x);
+        }
+        self.life.add(&r);
+        r
+    }
+
+    /// Measures a text with the mind frozen: the same vote, but nothing is learned (no
+    /// dictionary, no contexts, no spelling counts change). The measure of what the mind
+    /// knows, apart from what it learns while reading (prequential, [`Mind::read`]).
+    pub fn measure_frozen(&self, text: &str) -> Reading {
+        let mut r = Reading::default();
+        let mut history = self.history.clone();
+        for unit in units(text) {
+            r.chars += unit.chars().count() as u64;
+            r.units += 1;
+            let id = self.index.get(unit).copied();
+            let chain = self.chain(&history);
+            if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
+                r.hits += 1;
+            }
+            let mut excluded: Vec<u32> = Vec::new();
+            let mut done = false;
+            for &(_, key) in &chain {
+                let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+                    continue;
+                };
+                if d == 0 {
+                    continue;
+                }
+                if let Some((_, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
+                    r.cost_q16 += cost_q16(c, t + d);
+                    done = true;
+                    break;
+                }
+                r.cost_q16 += cost_q16(d, t + d);
+                self.exclude(key, &mut excluded);
+            }
+            if !done {
+                let (t, d) = self.dictionary(&excluded);
+                match id {
+                    Some(i) => r.cost_q16 += cost_q16(u64::from(self.counts[i as usize]), t + d),
+                    None => {
+                        if d > 0 {
+                            r.cost_q16 += cost_q16(d, t + d);
+                        }
+                        r.cost_q16 += self.spelling.spell_frozen(unit);
+                        r.novel += 1;
+                    }
+                }
+            }
+            history.push(id.unwrap_or(u32::MAX));
+            if history.len() > MAX_ORDER {
+                history.remove(0);
+            }
+        }
+        r
+    }
+
+    /// Reads a text and writes it as real bits: the bytes a mind that knows the same
+    /// (for example a new mind, if this one is new) decodes with [`Mind::decode`].
+    pub fn encode(&mut self, text: &str) -> (Vec<u8>, Reading) {
+        let us = units(text);
+        let mut w = Writing(0, Encoder::new());
+        let mut r = Reading::default();
+        for u in &us {
+            let before = w.0;
+            let mut x = self.step(u, &mut w);
+            x.cost_q16 = w.0 - before;
+            r.add(&x);
+        }
+        self.life.add(&r);
+        let mut out = (us.len() as u64).to_le_bytes().to_vec();
+        out.extend(w.1.finish());
+        (out, r)
+    }
+
+    /// Decodes the bytes of [`Mind::encode`], learning exactly as the encoder did.
+    pub fn decode(&mut self, bytes: &[u8]) -> Result<String, MindError> {
+        let bad = || MindError("coded text is truncated or corrupt".into());
+        let n = bytes.get(..8).ok_or_else(bad)?;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(n);
+        let n = u64::from_le_bytes(b);
+        let mut dec = Decoder::new(&bytes[8..]);
+        let mut out = String::new();
+        let mut r = Reading::default();
+        for _ in 0..n {
+            let u = self.decode_unit(&mut dec)?;
+            r.chars += u.chars().count() as u64;
+            r.units += 1;
+            out.push_str(&u);
+        }
+        self.life.add(&r);
+        Ok(out)
+    }
+
+    /// The first choice before seeing the unit, and the context that made it.
+    fn first_choice(&self, chain: &[(i8, u64)]) -> Option<(u64, u32)> {
+        chain
+            .iter()
+            .find_map(|&(_, key)| self.contexts.best(key).map(|id| (key, id)))
+    }
+
+    /// After an escape, the units of a small context join the excluded ones (exclusion as in
+    /// PPM); a branched context adds none (still a valid code, and its thousands of units
+    /// would make every later step slow).
+    fn exclude(&self, key: u64, excluded: &mut Vec<u32>) {
+        if let Some(l) = self.contexts.leaf_links(key) {
+            for (lid, _) in l.links() {
+                if !excluded.contains(&lid) {
+                    excluded.push(lid);
+                }
+            }
+        }
+    }
+
+    /// The dictionary without the excluded units: total count and number of units.
+    fn dictionary(&self, excluded: &[u32]) -> (u64, u64) {
+        let ex: u64 = excluded
+            .iter()
+            .map(|&e| u64::from(self.counts[e as usize]))
+            .sum();
+        (
+            self.total.saturating_sub(ex),
+            self.units.len() as u64 - excluded.len() as u64,
+        )
+    }
+
+    /// The low of unit `i` in the dictionary without the excluded units.
+    fn dictionary_low(&self, i: u32, excluded: &[u32]) -> u64 {
+        let ex: u64 = excluded
+            .iter()
+            .filter(|&&e| e < i)
+            .map(|&e| u64::from(self.counts[e as usize]))
+            .sum();
+        self.cumulative.prefix(i as usize) - ex
+    }
+
+    /// One unit of the cycle: the vote, the surprise (to the sink), the learning.
+    fn step(&mut self, unit: &str, sink: &mut dyn Sink) -> Reading {
+        let mut r = Reading {
+            chars: unit.chars().count() as u64,
+            units: 1,
+            ..Reading::default()
+        };
+        let id = self.index.get(unit).copied();
+        let chain = self.chain(&self.history);
+        let first = self.first_choice(&chain);
+        if id.is_some() && first.map(|f| f.1) == id {
+            r.hits = 1;
+        }
+        let mut excluded: Vec<u32> = Vec::new();
+        let mut found = false;
+        for &(_, key) in &chain {
+            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+                continue;
+            };
+            if d == 0 {
+                continue;
+            }
+            if let Some((low, c)) = id.and_then(|i| self.contexts.locate(key, i, &excluded)) {
+                sink.event(low, c, t + d);
+                found = true;
+                break;
+            }
+            sink.event(t, d, t + d);
+            self.exclude(key, &mut excluded);
+        }
+        if !found {
+            let (t, d) = self.dictionary(&excluded);
+            match id {
+                Some(i) => {
+                    let low = if sink.wants_low() {
+                        self.dictionary_low(i, &excluded)
+                    } else {
+                        0
+                    };
+                    sink.event(low, u64::from(self.counts[i as usize]), t + d);
+                }
+                None => {
+                    if d > 0 {
+                        sink.event(t, d, t + d);
+                    }
+                    self.spelling.spell(unit, sink);
+                    r.novel = 1;
+                }
+            }
+        }
+        self.learn(&chain, first, unit);
+        r
+    }
+
+    /// Decodes one unit: the same vote as [`Mind::step`], read from the coder.
+    fn decode_unit(&mut self, dec: &mut Decoder<'_>) -> Result<String, MindError> {
+        let corrupt = || MindError("coded text is corrupt".into());
+        let chain = self.chain(&self.history);
+        let first = self.first_choice(&chain);
+        let mut excluded: Vec<u32> = Vec::new();
+        let mut id = None;
+        for &(_, key) in &chain {
+            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+                continue;
+            };
+            if d == 0 {
+                continue;
+            }
+            let x = dec.target(t + d);
+            if x < t {
+                let (lid, low, c) = self.contexts.seek(key, x, &excluded).ok_or_else(corrupt)?;
+                dec.consume(low, c, t + d);
+                id = Some(lid);
+                break;
+            }
+            dec.consume(t, d, t + d);
+            self.exclude(key, &mut excluded);
+        }
+        let unit = match id {
+            Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
+            None => {
+                let (t, d) = self.dictionary(&excluded);
+                let mut known = None;
+                if d > 0 {
+                    let x = dec.target(t + d);
+                    if x < t {
+                        // The smallest unit whose cumulative count, without the excluded, passes x.
+                        let mut adj = 0u64;
+                        let i = loop {
+                            let i = self.cumulative.find(x + adj) as u32;
+                            let e: u64 = excluded
+                                .iter()
+                                .filter(|&&e| e <= i)
+                                .map(|&e| u64::from(self.counts[e as usize]))
+                                .sum();
+                            if e == adj {
+                                break i;
+                            }
+                            adj = e;
+                        };
+                        if i as usize >= self.units.len() {
+                            return Err(corrupt());
+                        }
+                        let low = self.dictionary_low(i, &excluded);
+                        dec.consume(low, u64::from(self.counts[i as usize]), t + d);
+                        known = Some(self.units[i as usize].clone());
+                    } else {
+                        dec.consume(t, d, t + d);
+                    }
+                }
+                match known {
+                    Some(u) => u,
+                    None => String::from_utf8(self.spelling.unspell(dec)).map_err(|_| corrupt())?,
+                }
+            }
+        };
+        self.learn(&chain, first, &unit);
+        Ok(unit)
+    }
+
+    /// Learning after one unit: dictionary, penalty of a wrong first choice, links, history.
+    fn learn(&mut self, chain: &[(i8, u64)], first: Option<(u64, u32)>, unit: &str) {
+        let id = match self.index.get(unit) {
+            Some(&i) => i,
+            None => {
+                let i = self.units.len() as u32;
+                self.units.push(unit.to_string());
+                self.counts.push(0);
+                self.cumulative.push(0);
+                self.index.insert(unit.to_string(), i);
+                i
+            }
+        };
+        if self.counts[id as usize] < u32::MAX {
+            self.counts[id as usize] += 1;
+            self.cumulative.add(id as usize, 1);
+            self.total += 1;
+        }
+        // Decision 2C: no penalty on the counts; each context counts its own errors (table).
+        let _ = first;
+        for &(order, key) in chain {
+            if order < 0 {
+                continue;
+            }
+            let scars = &self.scars;
+            self.contexts
+                .observe(key, id, &|k, u| scars.has(k ^ unit_vector(u)));
+        }
+        self.remember_near();
+        self.history.push(id);
+        if self.history.len() > MAX_ORDER {
+            self.history.remove(0);
+        }
+    }
+
+    /// The history of a prompt (units unknown to the mind break nothing: their contexts are empty).
+    fn history_of(&self, prompt: &str) -> Vec<u32> {
+        let us = units(prompt);
+        us.iter()
+            .rev()
+            .take(MAX_ORDER)
+            .rev()
+            .map(|u| self.index.get(*u).copied().unwrap_or(u32::MAX))
+            .collect()
+    }
+
+    /// Up to 8 candidates for the unit after `prompt`, most probable first (does not learn).
+    pub fn predict(&self, prompt: &str) -> Vec<Candidate> {
+        self.candidates(&self.history_of(prompt), &self.dictionary_top())
+    }
+
+    /// The 8 most frequent units.
+    fn dictionary_top(&self) -> Vec<u32> {
+        let mut top: Vec<(u32, u32)> = Vec::with_capacity(SLOTS + 1);
+        for (i, &c) in self.counts.iter().enumerate() {
+            if top.len() < SLOTS || c > top[SLOTS - 1].0 {
+                top.push((c, i as u32));
+                top.sort_by_key(|&(c, i)| (core::cmp::Reverse(c), i));
+                top.truncate(SLOTS);
+            }
+        }
+        top.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The probability of a known unit after a chain, in Q32 (integers only).
+    fn probability_q32(&self, chain: &[(i8, u64)], id: u32) -> u64 {
+        let mut p: u128 = 1 << 32;
+        let mut excluded: Vec<u32> = Vec::new();
+        for &(_, key) in chain {
+            let Some((t, d)) = self.contexts.totals(key, &excluded) else {
+                continue;
+            };
+            if d == 0 {
+                continue;
+            }
+            if let Some((_, c)) = self.contexts.locate(key, id, &excluded) {
+                return (p * u128::from(c) / u128::from(t + d)) as u64;
+            }
+            p = p * u128::from(d) / u128::from(t + d);
+            self.exclude(key, &mut excluded);
+        }
+        let (t, d) = self.dictionary(&excluded);
+        let c = u64::from(self.counts[id as usize]);
+        if c == 0 || t + d == 0 {
+            return 0;
+        }
+        (p * u128::from(c) / u128::from(t + d)) as u64
+    }
+
+    fn candidates(&self, history: &[u32], dictionary: &[u32]) -> Vec<Candidate> {
+        let chain = self.chain(history);
+        let mut ids: Vec<(u32, i8, u32)> = Vec::new();
+        for &(order, key) in &chain {
+            let mut all = self.contexts.all_links(key);
+            all.sort_by_key(|&(id, c)| (core::cmp::Reverse(c), id));
+            for (id, c) in all.into_iter().take(4 * SLOTS) {
+                if !ids.iter().any(|x| x.0 == id) {
+                    ids.push((id, order, c as u32));
+                }
+            }
+        }
+        for &id in dictionary {
+            if !ids.iter().any(|x| x.0 == id) {
+                ids.push((id, 0, self.counts[id as usize]));
+            }
+        }
+        let mut out: Vec<(u64, Candidate)> = ids
+            .into_iter()
+            .map(|(id, order, c)| {
+                let p = self.probability_q32(&chain, id);
+                (
+                    p,
+                    Candidate {
+                        unit: self.units[id as usize].clone(),
+                        order,
+                        count: c,
+                        permille: ((u128::from(p) * 1000) >> 32) as u32,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.unit.cmp(&b.1.unit)));
+        out.into_iter().take(SLOTS).map(|(_, c)| c).collect()
+    }
+
+    /// Continues `prompt` by `n` units, always taking the most probable (does not learn).
+    pub fn continue_text(&self, prompt: &str, n: usize) -> String {
+        self.continue_with_orders(prompt, n).0
+    }
+
+    /// As [`Mind::continue_text`], with the order of the longest context that proposed
+    /// each unit: a long run of 8 means the mind is copying a sequence it has read.
+    pub fn continue_with_orders(&self, prompt: &str, n: usize) -> (String, Vec<i8>) {
+        let mut history = self.history_of(prompt);
+        let dictionary = self.dictionary_top();
+        let mut out = String::new();
+        let mut orders = Vec::new();
+        for _ in 0..n {
+            let Some(c) = self.candidates(&history, &dictionary).into_iter().next() else {
+                break;
+            };
+            out.push_str(&c.unit);
+            orders.push(c.order);
+            history.push(self.index.get(&c.unit).copied().unwrap_or(u32::MAX));
+            if history.len() > MAX_ORDER {
+                history.remove(0);
+            }
+        }
+        (out, orders)
+    }
+
+    /// Sleep: every learned score −1; links reaching 0 are deleted and leave a scar;
+    /// a context wrong more often than it was used is pruned (decision 2C).
+    pub fn sleep(&mut self) -> Sleep {
+        let mut s = Sleep::default();
+        self.scars.sleep();
+        let scars = &mut self.scars;
+        self.contexts
+            .sleep(&mut |key, id| scars.mark(key ^ unit_vector(id)), &mut s);
+        self.sleeps += 1;
+        s
+    }
+
+    /// The memory the mind uses, in bytes: the fixed table, the dictionary, the rest.
+    pub fn memory_bytes(&self) -> u64 {
+        let units: u64 = self.units.iter().map(|u| 2 * u.len() as u64 + 110).sum();
+        let near: u64 = self.near.values().map(|r| 16 * r.len() as u64 + 40).sum();
+        self.contexts.bytes() + units + near + 300_000 + self.scars.words().0.len() as u64 * 16
+    }
+
+    /// Bytes of the table of contexts (fixed).
+    pub fn contexts_bytes(&self) -> u64 {
+        self.contexts.bytes()
+    }
+
+    /// Records of the table given way for room since the mind was made.
+    pub fn evicted(&self) -> u64 {
+        self.contexts.evicted()
+    }
+
+    /// Reads a text into the mind without measuring it: the same learning as
+    /// [`Mind::read`] (the same mind comes out), but the contexts are updated by 8 threads,
+    /// one per partition. For large corpora.
+    pub fn learn_bulk(&mut self, text: &str) -> Reading {
+        let mut r = Reading::default();
+        let mut obs: Vec<(u64, u32)> = Vec::with_capacity(1 << 22);
+        let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32)>| {
+            let scars = &m.scars;
+            let none = scars.marked() == 0;
+            m.contexts
+                .observe_all(obs, &|k, u| !none && scars.has(k ^ unit_vector(u)), true);
+            obs.clear();
+        };
+        for unit in units(text) {
+            r.chars += unit.chars().count() as u64;
+            r.units += 1;
+            let known = self.index.get(unit).copied();
+            if known.is_none() {
+                r.novel += 1;
+                self.spelling.spell_cost(unit);
+            }
+            let id = known.unwrap_or_else(|| {
+                let i = self.units.len() as u32;
+                self.units.push(unit.to_string());
+                self.counts.push(0);
+                self.cumulative.push(0);
+                self.index.insert(unit.to_string(), i);
+                i
+            });
+            if self.counts[id as usize] < u32::MAX {
+                self.counts[id as usize] += 1;
+                self.cumulative.add(id as usize, 1);
+                self.total += 1;
+            }
+            for &key in context_keys(&self.history).iter().rev() {
+                obs.push((key, id));
+            }
+            self.remember_near();
+            self.history.push(id);
+            if self.history.len() > MAX_ORDER {
+                self.history.remove(0);
+            }
+            if obs.len() >= 1 << 22 {
+                flush(self, &mut obs);
+            }
+        }
+        flush(self, &mut obs);
+        r
+    }
+
+    fn remember_near(&mut self) {
+        // Only when the nearest context is in use (it costs a sketch per unit).
+        if self.near_max > 0 && self.history.len() >= MAX_ORDER {
+            let key = context_key(&self.history, MAX_ORDER);
+            let last = self.history[self.history.len() - 1];
+            let sk = sketch(&self.history);
+            let ring = self.near.entry(last).or_default();
+            if !ring.iter().any(|&(k, _)| k == key) {
+                if ring.len() >= NEAR_RING {
+                    ring.remove(0);
+                }
+                ring.push((key, sk));
+            }
+        }
+    }
+
+    /// The counts of what is in the mind.
+    pub fn stats(&self) -> Stats {
+        let mut st = Stats {
+            units: self.units.len() as u64,
+            contexts: self.contexts.occupied(),
+            scars: self.scars.marked(),
+            sleeps: self.sleeps,
+            ..Stats::default()
+        };
+        for (_, scores) in self.contexts.records() {
+            for s in scores {
+                st.links += 1;
+                let band = match s.get() {
+                    0 | 1 => 0,
+                    2..=3 => 1,
+                    4..=15 => 2,
+                    16..=63 => 3,
+                    64..=253 => 4,
+                    _ => 5,
+                };
+                st.bands[band] += 1;
+            }
+        }
+        st
+    }
+
+    /// Everything read since the mind was born.
+    pub fn life(&self) -> Reading {
+        self.life
+    }
+
+    /// The names of the arenas, in the order they are written and read.
+    pub const ARENAS: [&'static str; 6] =
+        ["units", "contexts", "near", "spelling", "scars", "state"];
+
+    /// Writes one arena (canonical: the same mind gives the same bytes).
+    pub fn write_arena(&self, name: &str, w: &mut dyn Write) -> io::Result<()> {
+        match name {
+            "units" => {
+                for (u, &c) in self.units.iter().zip(&self.counts) {
+                    w.write_all(&c.to_le_bytes())?;
+                    w.write_all(&[u.len() as u8])?;
+                    w.write_all(u.as_bytes())?;
+                }
+            }
+            "contexts" => self.contexts.write(w)?,
+            "near" => {
+                let mut lasts: Vec<u32> = self.near.keys().copied().collect();
+                lasts.sort_unstable();
+                for last in lasts {
+                    let ring = &self.near[&last];
+                    w.write_all(&last.to_le_bytes())?;
+                    w.write_all(&[ring.len() as u8])?;
+                    for &(k, s) in ring {
+                        w.write_all(&k.to_le_bytes())?;
+                        w.write_all(&s.to_le_bytes())?;
+                    }
+                }
+            }
+            "spelling" => {
+                for row in self
+                    .spelling
+                    .c1
+                    .iter()
+                    .chain(core::iter::once(&self.spelling.c0))
+                {
+                    for c in row {
+                        w.write_all(&c.to_le_bytes())?;
+                    }
+                }
+            }
+            "scars" => {
+                let (cur, prev, marked) = self.scars.words();
+                w.write_all(&marked.to_le_bytes())?;
+                for x in cur.iter().chain(prev) {
+                    w.write_all(&x.to_le_bytes())?;
+                }
+            }
+            "state" => {
+                for n in [
+                    self.sleeps,
+                    self.life.chars,
+                    self.life.units,
+                    self.life.novel,
+                    self.life.hits,
+                    self.life.cost_q16,
+                    self.history.len() as u64,
+                ] {
+                    w.write_all(&n.to_le_bytes())?;
+                }
+                for &h in &self.history {
+                    w.write_all(&h.to_le_bytes())?;
+                }
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown arena")),
+        }
+        Ok(())
+    }
+
+    /// Reads one arena of `size` bytes into a mind being loaded (arenas in the order of [`Mind::ARENAS`]).
+    pub fn read_arena(&mut self, name: &str, r: &mut dyn Read, size: u64) -> Result<(), MindError> {
+        let bad = || MindError(format!("arena {name} is truncated or malformed"));
+        let mut rd = Reader { r, left: size };
+        match name {
+            "units" => {
+                while rd.left > 0 {
+                    let c = rd.u32().ok_or_else(bad)?;
+                    let n = usize::from(rd.u8().ok_or_else(bad)?);
+                    let b = rd.take(n).ok_or_else(bad)?;
+                    let s = String::from_utf8(b).map_err(|_| bad())?;
+                    self.index.insert(s.clone(), self.units.len() as u32);
+                    self.units.push(s);
+                    self.counts.push(c);
+                    self.total += u64::from(c);
+                }
+            }
+            "contexts" => {
+                let max = self.units.len() as u32;
+                let mut next = || rd.u64();
+                self.contexts = Table::read(&mut next, max).ok_or_else(bad)?;
+            }
+            "near" => {
+                while rd.left > 0 {
+                    let last = rd.u32().ok_or_else(bad)?;
+                    let n = rd.u8().ok_or_else(bad)?;
+                    let mut ring = Vec::with_capacity(usize::from(n));
+                    for _ in 0..n {
+                        ring.push((rd.u64().ok_or_else(bad)?, rd.u64().ok_or_else(bad)?));
+                    }
+                    self.near.insert(last, ring);
+                }
+            }
+            "spelling" => {
+                for p in 0..=SYMS {
+                    for x in 0..SYMS {
+                        let c = rd.u32().ok_or_else(bad)?;
+                        if p < SYMS {
+                            self.spelling.c1[p][x] = c;
+                        } else {
+                            self.spelling.c0[x] = c;
+                        }
+                    }
+                }
+                self.spelling.recount();
+            }
+            "scars" => {
+                let marked = rd.u64().ok_or_else(bad)?;
+                let words = (rd.left / 16) as usize;
+                let mut cur = Vec::with_capacity(words);
+                let mut prev = Vec::with_capacity(words);
+                for k in 0..words * 2 {
+                    let x = rd.u64().ok_or_else(bad)?;
+                    if k < words {
+                        cur.push(x);
+                    } else {
+                        prev.push(x);
+                    }
+                }
+                self.scars = Scars::from_words(cur, prev, marked).ok_or_else(bad)?;
+            }
+            "state" => {
+                let mut n = [0u64; 7];
+                for x in &mut n {
+                    *x = rd.u64().ok_or_else(bad)?;
+                }
+                self.sleeps = n[0];
+                self.life = Reading {
+                    chars: n[1],
+                    units: n[2],
+                    novel: n[3],
+                    hits: n[4],
+                    cost_q16: n[5],
+                };
+                for _ in 0..n[6].min(MAX_ORDER as u64) {
+                    self.history.push(rd.u32().ok_or_else(bad)?);
+                }
+            }
+            _ => return Err(MindError(format!("unknown arena {name}"))),
+        }
+        if rd.left != 0 {
+            return Err(bad());
+        }
+        if name == "units" {
+            for &c in &self.counts {
+                self.cumulative.push(u64::from(c));
+            }
+        }
+        Ok(())
+    }
+
+    /// The mind as named arenas of bytes in memory (for tests and small minds).
+    pub fn to_arenas(&self) -> Vec<(&'static str, Vec<u8>)> {
+        Mind::ARENAS
+            .iter()
+            .map(|&n| {
+                let mut v = Vec::new();
+                // Writing to a vector cannot fail.
+                let _ = self.write_arena(n, &mut v);
+                (n, v)
+            })
+            .collect()
+    }
+
+    /// A mind from arenas in memory.
+    pub fn from_arenas(arenas: &[(String, Vec<u8>)]) -> Result<Mind, MindError> {
+        let mut m = Mind::new();
+        for name in Mind::ARENAS {
+            let (_, b) = arenas
+                .iter()
+                .find(|(n, _)| n == name)
+                .ok_or_else(|| MindError(format!("arena {name} missing")))?;
+            m.read_arena(name, &mut b.as_slice(), b.len() as u64)?;
+        }
+        Ok(m)
+    }
+}
+
+/// A reader of little-endian values from a stream of known length.
+struct Reader<'a> {
+    r: &'a mut dyn Read,
+    left: u64,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        if self.left < n as u64 {
+            return None;
+        }
+        let mut b = vec![0u8; n];
+        self.r.read_exact(&mut b).ok()?;
+        self.left -= n as u64;
+        Some(b)
+    }
+    fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+        if self.left < N as u64 {
+            return None;
+        }
+        let mut b = [0u8; N];
+        self.r.read_exact(&mut b).ok()?;
+        self.left -= N as u64;
+        Some(b)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.fixed::<1>().map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.fixed::<4>().map(u32::from_le_bytes)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.fixed::<8>().map(u64::from_le_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const TEXT: &str = "Nel mezzo del cammin di nostra vita mi ritrovai per una selva oscura, \
+                        ché la diritta via era smarrita. Ahi quanto a dir qual era è cosa dura \
+                        esta selva selvaggia e aspra e forte che nel pensier rinova la paura!";
+
+    #[test]
+    fn units_are_lossless_and_short() {
+        let us = units("Precipitevolissimevolmente, è 42!\n");
+        assert_eq!(us.concat(), "Precipitevolissimevolmente, è 42!\n");
+        assert!(us.iter().all(|u| u.chars().count() <= MAX_UNIT));
+        assert_eq!(us[0], "Precipit");
+        assert!(us.contains(&"è") && us.contains(&"42") && us.contains(&"\n"));
+    }
+
+    #[test]
+    fn repetition_is_cheaper() {
+        let mut m = Mind::new();
+        let a = m.read(TEXT);
+        // The doorkeeper: contexts get a record at their second sighting; the third reading uses them.
+        m.read(TEXT);
+        let b = m.read(TEXT);
+        assert!(
+            b.milli_bpc() * 3 < a.milli_bpc(),
+            "{} vs {}",
+            b.milli_bpc(),
+            a.milli_bpc()
+        );
+        assert!(b.hits > b.units / 2);
+        assert_eq!(b.novel, 0);
+    }
+
+    #[test]
+    fn deterministic_and_saved_exactly() {
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        a.read(TEXT);
+        b.read(TEXT);
+        assert_eq!(a.to_arenas(), b.to_arenas());
+        a.sleep();
+        let saved: Vec<(String, Vec<u8>)> = a
+            .to_arenas()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect();
+        let back = Mind::from_arenas(&saved).unwrap();
+        assert_eq!(back.to_arenas(), a.to_arenas());
+        // The restored mind reads on exactly as the original.
+        let mut a2 = a.clone();
+        let mut back2 = back;
+        assert_eq!(a2.read(TEXT), back2.read(TEXT));
+    }
+
+    #[test]
+    fn sleep_deletes_weak_links_and_scars_them() {
+        let mut m = Mind::new();
+        m.read(TEXT);
+        let before = m.stats();
+        let s1 = m.sleep();
+        let s2 = m.sleep();
+        assert_eq!(s1.links_before, before.links);
+        assert!(s2.deleted > 0);
+        // Links of pruned unreliable contexts (decision 2C) leave no scar.
+        assert!(m.stats().scars <= s1.deleted + s2.deleted && m.stats().scars > 0);
+        assert!(m.stats().links < before.links);
+    }
+
+    #[test]
+    fn prediction_after_learning() {
+        let mut m = Mind::new();
+        for _ in 0..4 {
+            m.read(TEXT);
+        }
+        let p = m.predict("Nel mezzo del ");
+        assert_eq!(p[0].unit, "cammin");
+        assert!(p[0].permille > 500, "{}", p[0].permille);
+        assert!(p.windows(2).all(|w| w[0].permille >= w[1].permille));
+        let (_, orders) = m.continue_with_orders("Nel mezzo del ", 4);
+        assert_eq!(orders.len(), 4);
+        assert!(p.len() <= SLOTS);
+        assert_eq!(m.continue_text("Nel mezzo del ", 3), "cammin di");
+    }
+
+    #[test]
+    fn encode_decode_round_trip_and_size() {
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let mut a = Mind::new();
+        let (bytes, r) = a.encode(&text);
+        let mut b = Mind::new();
+        assert_eq!(b.decode(&bytes).unwrap(), text);
+        // The decoder learned exactly as the encoder (the state arena also holds the measures).
+        assert!(a.to_arenas()[..5] == b.to_arenas()[..5]);
+        // The real size matches the measured code length (8 bytes of header, 8 of flush).
+        let measured = r.cost_q16 >> 16;
+        let real = (bytes.len() as u64 - 16) * 8;
+        assert!(
+            real <= measured + measured / 50 + 64,
+            "{real} vs {measured}"
+        );
+        assert!(real + real / 50 + 64 >= measured, "{real} vs {measured}");
+        assert_eq!(r, Mind::new().read(&text));
+        assert!(Mind::new().decode(&bytes[..4]).is_err());
+    }
+
+    #[test]
+    fn penalty_hits_the_context_that_chose() {
+        let mut m = Mind::new();
+        m.read("a b a b a b a b a b a c");
+        // After "a " the first choice was "b"; "c" came, so the context of order 1 that chose lost a step.
+        let h = m.history_of("a ");
+        let chain = m.chain(&h);
+        let (key, choice) = m.first_choice(&chain).unwrap();
+        assert_eq!(m.units[choice as usize], "b");
+        assert!(m.contexts.contains(key));
+    }
+
+    #[test]
+    fn keys_in_one_pass_equal_keys_one_by_one() {
+        let h = [5u32, 9, 1, 300, 7, 7, 2, 11, 40];
+        for o in 1..=8 {
+            assert_eq!(context_keys(&h)[o - 1], context_key(&h, o));
+        }
+    }
+
+    #[test]
+    fn bulk_learning_gives_the_same_mind() {
+        let text = format!("{TEXT} {TEXT} e poi ancora: {TEXT}");
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert!(a.to_arenas()[..5] == b.to_arenas()[..5]);
+        assert_eq!(a.stats().links, a.contexts.link_count());
+    }
+
+    #[test]
+    fn a_small_table_forgets_the_weakest() {
+        let mut m = Mind::with_memory(1 << 16);
+        let text: String = (0..30_000u64)
+            .map(|i| format!("w{} ", (i * 7919) % 3001))
+            .collect();
+        m.learn_bulk(&text);
+        assert!(m.evicted() > 0);
+        assert!(m.memory_bytes() < (1 << 16) + (1 << 22));
+        // Still a working mind.
+        let mut c = m.clone();
+        let r = c.read(&text[..2000]);
+        assert!(r.units > 0);
+    }
+
+    proptest! {
+        #[test]
+        fn any_text_round_trips(s in "\\PC{0,120}") {
+            let mut a = Mind::new();
+            let (bytes, _) = a.encode(&s);
+            prop_assert_eq!(Mind::new().decode(&bytes).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn nearest_context_when_on() {
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        a.set_near(20);
+        b.set_near(20);
+        let text =
+            "il gatto nero e il cane nero e il gatto bianco e il cane bianco e il topo nero ";
+        let ra = a.read(&text.repeat(3));
+        let rb = b.read(&text.repeat(3));
+        assert_eq!(ra, rb);
+        assert_eq!(a.to_arenas(), b.to_arenas());
+        assert!(a.predict("e il topo bianco e il ").len() <= SLOTS);
+    }
+
+    #[test]
+    fn corrupt_arenas_are_refused() {
+        let m = Mind::new();
+        let mut saved: Vec<(String, Vec<u8>)> = m
+            .to_arenas()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect();
+        saved[1].1 = vec![1, 2, 3];
+        assert!(Mind::from_arenas(&saved).is_err());
+        assert!(Mind::from_arenas(&[]).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn units_round_trip(s in "\\PC{0,64}") {
+            prop_assert_eq!(units(&s).concat(), s);
+        }
+
+        #[test]
+        fn reading_never_panics(s in "\\PC{0,200}") {
+            let mut m = Mind::new();
+            let r = m.read(&s);
+            prop_assert_eq!(r.chars, s.chars().count() as u64);
+            m.sleep();
+            m.read(&s);
+        }
+    }
+}

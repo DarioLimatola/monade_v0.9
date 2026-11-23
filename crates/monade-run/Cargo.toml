@@ -1,0 +1,23 @@
+[package]
+name = "monade-run"
+description = "The command line of the Monade: the only writer of point 0 and of the specifications."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The oracle (slow references) is compiled in so that `check` can compare
+# fast and slow at run time; the engine itself never uses it.
+monade-core = { path = "../monade-core", features = ["oracle"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The gzip baseline of `bench` (MIT or Apache-2.0; pure Rust backend).
+flate2 = "1"
+# The hash of the pages of the mind on disk and of the splits of a corpus.
+# Specchio, the interface: a small, synchronous HTTP server on localhost only.
+tiny_http = "0.12"
+blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+ruzstd = "0.9.1"
+
+[lints]
+workspace = true
