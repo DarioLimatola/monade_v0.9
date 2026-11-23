@@ -16,6 +16,12 @@
 //!   room was measured worse after training: the table fills with one-off contexts.)
 //! - **Errors apart** (decision 2C): each context counts the times its strongest unit was not
 //!   what came; sleep prunes a context wrong more often than it was used.
+//! - **Sleep keeps what it learned** (0.9.7): sleep never lowers a score. It tidies (the
+//!   unreliable contexts of decision 2C, records no context reaches, totals rebuilt) and
+//!   deletes links only when memory needs it: when more than [`FILL_HIGH`] of a partition's
+//!   records are in use, a threshold rises from the lowest score until deleting every link up to
+//!   it brings the use down to [`FILL_LOW`]; with room it deletes no link. A deleted link leaves
+//!   a scar, and a scarred link comes back at its second sighting (the doorkeeper's rule).
 //! - **Space-Saving** (decision 3B): a full leaf at the deepest level replaces its weakest link;
 //!   the newcomer enters at its score + 1.
 //! - **Partitions:** the 3 high bits of the key (one octal digit) choose the partition; all
@@ -32,6 +38,10 @@ pub const DEPTH: usize = 8;
 pub const PARTS: usize = 8;
 /// Bytes of one record (56) with its key in the key column (8).
 pub const RECORD_BYTES: u64 = 64;
+/// Use of a partition (records in use, in thousandths) above which sleep deletes (Proposed).
+pub const FILL_HIGH: u64 = 900;
+/// Use of a partition (in thousandths) a sleep under pressure brings it down to (Proposed).
+pub const FILL_LOW: u64 = 750;
 
 /// One record: key; 4 words (leaf: 8 ids; node: 8 child totals); 1 word (leaf: 8 scores;
 /// head node: distinct units | strongest unit << 32); 1 word (length, errors, flags).
@@ -211,6 +221,13 @@ impl Part {
         false
     }
 
+    /// Whether a link deleted by a sleep (a scar) is kept out: the first sighting after its
+    /// deletion only marks the doorkeeper, from the second on it comes back (the same rule as
+    /// a new context). Without scars the doorkeeper is not touched.
+    fn scarred(&mut self, key: u64, id: u32, scar: ScarCheck<'_>) -> bool {
+        scar(key, id) && !self.admit(key ^ mix64(u64::from(id) ^ 0x2545_f491_4f6c_dd1d))
+    }
+
     /// A free record for `key`, never one of `pinned` (the path being written).
     fn take(&mut self, key: u64, pinned: &[usize]) -> Option<usize> {
         let b = self.base(key);
@@ -260,7 +277,7 @@ impl Part {
     /// One observation: `id` followed the context `key`. Returns whether a link was added.
     fn observe(&mut self, key: u64, id: u32, init: Score, scar: ScarCheck<'_>) -> bool {
         let Some(head) = self.slot(key) else {
-            if scar(key, id) || !self.admit(key) {
+            if self.scarred(key, id, scar) || !self.admit(key) {
                 return false;
             }
             let Some(i) = self.take(key, &[]) else {
@@ -293,7 +310,7 @@ impl Part {
             i = match self.slot(ck) {
                 Some(c) => c,
                 None => {
-                    if scar(key, id) {
+                    if self.scarred(key, id, scar) {
                         return false;
                     }
                     let pinned: Vec<usize> = path.iter().map(|p| p.0).collect();
@@ -323,7 +340,7 @@ impl Part {
                 set_score(r, k, s);
             }
             None => {
-                if scar(key, id) {
+                if self.scarred(key, id, scar) {
                     return false;
                 }
                 if len(&self.recs[leaf]) < WAYS {
@@ -690,11 +707,14 @@ impl Part {
         }
     }
 
-    /// Sleep of one tree: decay leaves, rebuild totals; returns (total, distinct, best).
+    /// Sleep of one tree: the links of score `threshold` or less are deleted (each leaves a
+    /// scar through `mark`), the others keep their score; totals, distinct units and the
+    /// strongest unit are rebuilt. Returns (total, distinct, best).
     fn sleep_tree(
         &mut self,
         i: usize,
         head_key: u64,
+        threshold: u8,
         touched: &mut [u64],
         mark: &mut dyn FnMut(u64, u32),
         out: &mut crate::mind::Sleep,
@@ -707,7 +727,7 @@ impl Part {
             for s in 0..8 {
                 let ck = child(r[0], s);
                 let (ct, cd, cb) = match self.slot(ck) {
-                    Some(c) => self.sleep_tree(c, head_key, touched, mark, out),
+                    Some(c) => self.sleep_tree(c, head_key, threshold, touched, mark, out),
                     None => (0, 0, None),
                 };
                 set_id(&mut node, s, ct.min(u64::from(u32::MAX)) as u32);
@@ -722,7 +742,6 @@ impl Part {
             if t == 0 && !is_head(&r) {
                 self.recs[i] = [0; 7];
                 self.keys[i] = 0;
-                out.contexts_removed += 1;
                 return (0, 0, None);
             }
             if is_head(&r) {
@@ -732,13 +751,12 @@ impl Part {
             return (t, d, best);
         }
         let n = len(&r);
-        out.links_before += n as u64;
         let mut kept = [r[0], 0, 0, 0, 0, 0, r[6] & !0xff];
         let mut m = 0;
         let mut best: Option<(u32, u64)> = None;
         for k in 0..n {
-            let mut s = score_at(&r, k);
-            if s.decay() {
+            let s = score_at(&r, k);
+            if s.get() <= threshold && !s.is_foundational() {
                 out.deleted += 1;
                 self.links -= 1;
                 mark(head_key, id_at(&r, k));
@@ -754,7 +772,6 @@ impl Part {
         if m == 0 {
             self.recs[i] = [0; 7];
             self.keys[i] = 0;
-            out.contexts_removed += 1;
             return (0, 0, None);
         }
         set_len(&mut kept, m);
@@ -773,14 +790,68 @@ impl Part {
             }
         } else {
             out.deleted += len(&r) as u64;
-            out.links_before += len(&r) as u64;
             self.links -= len(&r) as u64;
         }
         self.recs[i] = [0; 7];
         self.keys[i] = 0;
     }
 
+    /// Records in use.
+    fn used(&self) -> u64 {
+        self.keys.iter().filter(|&&k| k != 0).count() as u64
+    }
+
+    /// The threshold of a sleep: 0 (nothing to delete) while at most [`FILL_HIGH`] of the
+    /// records are in use; above it, the lowest score such that deleting every link up to it
+    /// brings the use down to [`FILL_LOW`]. It counts only the leaves it would empty (nodes
+    /// and contexts emptied with them free more), so the use ends at or below the low mark.
+    fn threshold(&self) -> u8 {
+        let n = self.recs.len() as u64;
+        let used = self.used();
+        if used * 1000 <= n * FILL_HIGH {
+            return 0;
+        }
+        let need = used - n * FILL_LOW / 1000;
+        let mut leaves = [0u64; 256];
+        for (r, &k) in self.recs.iter().zip(&self.keys) {
+            if k != 0 && !is_node(r) {
+                leaves[strength(r) as usize] += 1;
+            }
+        }
+        let mut freed = leaves[0];
+        for t in 1..=Score::MAX_LEARNED.get() {
+            freed += leaves[usize::from(t)];
+            if freed >= need {
+                return t;
+            }
+        }
+        Score::MAX_LEARNED.get()
+    }
+
+    /// Sleep of a partition: first a sweep that deletes no link of a reliable context
+    /// (unreliable contexts and unreachable records go, totals are rebuilt); then, only if
+    /// memory needs it, a second sweep deletes the links up to the threshold.
     fn sleep(&mut self, mark: &mut dyn FnMut(u64, u32), out: &mut crate::mind::Sleep) {
+        out.records += self.recs.len() as u64;
+        out.used_before += self.used();
+        out.links_before += self.links;
+        self.sweep(0, mark, out);
+        let threshold = self.threshold();
+        if threshold > 0 {
+            self.sweep(threshold, mark, out);
+            out.threshold = out.threshold.max(threshold);
+        }
+        out.used_after += self.used();
+    }
+
+    /// One pass over every context: unreliable contexts (decision 2C) and records no context
+    /// reaches are removed, every tree goes through [`Part::sleep_tree`].
+    fn sweep(
+        &mut self,
+        threshold: u8,
+        mark: &mut dyn FnMut(u64, u32),
+        out: &mut crate::mind::Sleep,
+    ) {
         let mut touched = vec![0u64; self.recs.len().div_ceil(64)];
         for i in 0..self.recs.len() {
             let r = self.recs[i];
@@ -798,16 +869,19 @@ impl Part {
             if u64::from(errors(&r)) > used.max(8) {
                 self.clear_tree(i, out);
                 out.contexts_removed += 1;
+                out.unreliable += 1;
                 continue;
             }
-            let (t, _, _) = self.sleep_tree(i, r[0], &mut touched, mark, out);
-            if t == 0 && self.keys[i] != 0 {
+            self.sleep_tree(i, r[0], threshold, &mut touched, mark, out);
+            if self.keys[i] == 0 {
+                out.contexts_removed += 1;
+            } else if !is_node(&self.recs[i]) || (0..8).any(|k| total_at(&self.recs[i], k) > 0) {
+                set_errors(&mut self.recs[i], 0);
+            } else {
+                // A branched context left without links.
                 self.recs[i] = [0; 7];
                 self.keys[i] = 0;
                 out.contexts_removed += 1;
-            }
-            if self.keys[i] != 0 {
-                set_errors(&mut self.recs[i], 0);
             }
         }
         // Records no head reaches any more (their head gave way) are cleared.
@@ -954,7 +1028,10 @@ impl Table {
         self.scratch = per;
     }
 
-    /// Sleep over every context; `mark(context key, unit)` for every deleted link.
+    /// Sleep over every partition (the rule is in the module documentation): no score is
+    /// lowered; links are deleted only in a partition filled above [`FILL_HIGH`], and
+    /// `mark(context key, unit)` is called for each of them (not for the links of unreliable
+    /// contexts, decision 2C).
     pub fn sleep(&mut self, mark: &mut dyn FnMut(u64, u32), out: &mut crate::mind::Sleep) {
         for p in &mut self.parts {
             p.sleep(mark, out);
@@ -1126,24 +1203,105 @@ mod tests {
         assert_eq!(t.all_links(key).len(), 3000);
     }
 
-    #[test]
-    fn sleep_keeps_trees_consistent() {
-        let mut t = Table::with_bytes(1 << 22);
+    /// Every context of `keys` in the table has exact totals, distinct count and strongest unit.
+    fn consistent(t: &Table, keys: &[u64]) -> bool {
+        keys.iter().all(|&k| {
+            let Some((tot, d)) = t.totals(k, &[]) else {
+                return true;
+            };
+            let all = t.all_links(k);
+            let top = all.iter().map(|x| x.1).max().unwrap_or(0);
+            let best = t
+                .best(k)
+                .and_then(|b| all.iter().find(|x| x.0 == b))
+                .map(|x| x.1);
+            d == all.len() as u64
+                && tot == all.iter().map(|x| x.1).sum::<u64>()
+                && best == Some(top)
+        })
+    }
+
+    /// The table of `sleep_under_pressure`: one large context (key 99, 300 units seen 1 to 3
+    /// times) and 400 small ones, all in partition 0 of a table of 128 records per partition.
+    fn crowded() -> (Table, Vec<u64>) {
+        let mut t = Table::with_bytes(1 << 16);
         let key = 99;
         seen_twice(&mut t, key, 0);
-        for id in 1..500u32 {
+        for id in 1..300u32 {
             for _ in 0..(1 + id % 3) {
                 t.observe(key, id, NO);
             }
         }
+        let mut keys = vec![key];
+        for j in 0..400u64 {
+            let k = 1000 + 2 * j;
+            for n in 0..(2 + j % 4) {
+                t.observe(k, (j % 7 + n % 2) as u32, NO);
+            }
+            keys.push(k);
+        }
+        (t, keys)
+    }
+
+    #[test]
+    fn sleep_with_room_deletes_nothing() {
+        let mut t = Table::with_bytes(1 << 22);
+        let (_, keys) = crowded();
+        for &k in &keys {
+            seen_twice(&mut t, k, (k % 5) as u32);
+            t.observe(k, 9, NO);
+        }
+        let before: Vec<_> = t.records().collect();
         let mut s = crate::mind::Sleep::default();
-        t.sleep(&mut |_, _| {}, &mut s);
-        t.sleep(&mut |_, _| {}, &mut s);
-        let (tot, d) = t.totals(key, &[]).unwrap();
-        let all = t.all_links(key);
-        assert_eq!(d, all.len() as u64);
-        assert_eq!(tot, all.iter().map(|x| x.1).sum::<u64>());
-        assert!(s.deleted > 0);
+        t.sleep(&mut |_, _| panic!("no link is deleted with room"), &mut s);
+        assert_eq!((s.deleted, s.threshold, s.contexts_removed), (0, 0, 0));
+        assert_eq!(s.used_before, s.used_after);
+        // Every link kept with its score (control: a sleep under pressure changes them, below).
+        assert_eq!(t.records().collect::<Vec<_>>(), before);
+        assert!(consistent(&t, &keys));
+    }
+
+    #[test]
+    fn sleep_under_pressure_deletes_the_weakest_until_there_is_room() {
+        let (mut t, keys) = crowded();
+        let before: Vec<_> = t.records().collect();
+        let mut s = crate::mind::Sleep::default();
+        let mut marked = Vec::new();
+        t.sleep(&mut |k, id| marked.push((k, id)), &mut s);
+        // Partition 0 was full: above the high mark before, at or below the low mark after.
+        let per = t.records_per_part() as u64;
+        assert!(s.used_before * 1000 > per * FILL_HIGH, "{s:?}");
+        assert!(s.threshold >= Score::INITIAL.get(), "{s:?}");
+        assert!(s.used_after * 1000 <= per * FILL_LOW, "{s:?}");
+        assert_eq!(s.unreliable, 0);
+        assert!(s.deleted > 0 && marked.len() as u64 == s.deleted);
+        assert_eq!(t.link_count(), s.links_before - s.deleted);
+        // What is left is above the threshold; the check is not empty: before the sleep some
+        // links were at or below it (the control that must fail).
+        let above = |r: &[(u64, Vec<Score>)]| {
+            r.iter()
+                .all(|(_, sc)| sc.iter().all(|x| x.get() > s.threshold))
+        };
+        assert!(above(&t.records().collect::<Vec<_>>()));
+        assert!(!above(&before));
+        assert!(consistent(&t, &keys));
+        // A second sleep finds room and deletes nothing.
+        let mut s2 = crate::mind::Sleep::default();
+        t.sleep(&mut |_, _| {}, &mut s2);
+        assert_eq!((s2.deleted, s2.threshold), (0, 0));
+    }
+
+    #[test]
+    fn a_scarred_link_comes_back_at_its_second_sighting() {
+        let mut t = Table::with_bytes(1 << 20);
+        seen_twice(&mut t, 77, 1);
+        let scar: ScarCheck<'_> = &|k, id| k == normal(77) && id == 2;
+        // Control: an unscarred unit enters a known context at once.
+        assert!(t.observe(77, 3, scar));
+        assert!(!t.observe(77, 2, scar));
+        assert!(t.all_links(77).iter().all(|x| x.0 != 2));
+        assert!(t.observe(77, 2, scar));
+        assert!(t.all_links(77).iter().any(|x| x.0 == 2));
     }
 
     proptest! {
@@ -1166,6 +1324,28 @@ mod tests {
             let mut it = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
             let back = Table::read(&mut || it.next(), 40).unwrap();
             prop_assert!(back == a);
+        }
+
+        #[test]
+        fn sleep_keeps_the_rule(obs in proptest::collection::vec((0u64..2000, 0u32..60), 0..6000)) {
+            let mut t = Table::with_bytes(1 << 16);
+            // One partition (small keys), so the threshold reported is its own.
+            for &(k, id) in &obs {
+                t.observe(k % 600 * 2, id % (1 + (k % 50) as u32), NO);
+            }
+            let keys: Vec<u64> = (0..600u64).map(|k| k * 2).collect();
+            let mut s = crate::mind::Sleep::default();
+            t.sleep(&mut |_, _| {}, &mut s);
+            prop_assert!(consistent(&t, &keys));
+            prop_assert_eq!(t.link_count(), t.records().map(|r| r.1.len() as u64).sum::<u64>());
+            let per = t.records_per_part() as u64;
+            if s.threshold == 0 {
+                // With room (after tidying), no link of a reliable context goes.
+                prop_assert!(s.unreliable > 0 || s.deleted == 0);
+            } else {
+                prop_assert!(s.used_after * 1000 <= per * FILL_LOW);
+                prop_assert!(t.records().all(|(_, sc)| sc.iter().all(|x| x.get() > s.threshold)));
+            }
         }
     }
 }
