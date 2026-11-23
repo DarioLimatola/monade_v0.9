@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.7 — 2026-11-23 (v0.097: compression track, part 1)
+## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint
 `a850a0d8ed79813f`, see `prereg\v0.9.7.md`): trained 1.941 bpc, cold 2.134, plain PPM 2.063,
@@ -44,6 +44,29 @@ training speed unchanged.
 On the author's reference run (fingerprint `a850a0d8ed79813f`): trained 1.831 bpc (0.9.6:
 1.941), frozen 1.997 (2.104), cold 2.030 (2.134); plain PPM 2.063, gzip 2.735, xz 2.150,
 zstd 2.181, PPMd 1.877. Trained, the mind beats PPMd. Held-out measure about 3 s → 29 s.
+
+### Part 2 (council 25)
+
+- **Speed, same bits:** `Table::view` gathers each context once per prediction; the excluded set
+  is a stamped mark per unit id (`Excluded`, membership in one read, clearing free); excluded
+  units of a large context are looked up level by level. Held-out measure about 35 % faster on the
+  developer machine; every number identical (property test against the 0.9.7 functions).
+- **Sleep keeps what was learned (T10):** scores are never lowered. Sleep removes unreliable
+  contexts (decision 2C) and, only when a partition is more than 90 % full, prunes links up to the
+  lowest score that brings it under 75 %. With room it deletes nothing. A scar no longer blocks a
+  link forever: it only asks for a second sighting. `Sleep` reports threshold and fill.
+  T10 on the developer subset (`--sleep-every 2000`): 1.783 bpc vs 1.787 without sleep
+  (old sleep 1.958, links 16.5 M → 3.7 M): **passed**.
+- **Tools for the learn curve (T11):** `bench --mind M` (measure from a saved mind, never saved
+  back), `bench --write-held FILE` (ids of validation and test works, Wikidata Q id when present),
+  `learn --exclude FILE`. Commands in `prereg\v0.9.7.md`.
+- **Documentation:** README for 0.9.7; `monade_v0.8.md` moved to `docs/history/`; arena `see`
+  and the on-disk layout in `docs/spec/bits-v1.md`; `docs/design/constitution.md` and
+  `grammar.md` (council 24); CONTEXT updated. Dead code removed (`Table::leaf_links`, `Links`).
+- **Mixer prototype (outside the repo, T4):** coding a known unit digit by digit along its octal
+  digits, each digit as 3 binary decisions mixed by two integer logistic mixers over orders 0–8,
+  gave **−0.15 bpc cold** in the harness (1.923 → 1.772) with a valid code. To be written in the
+  core next; speed and the warm (trained) gain still to be measured there.
 
 ## 0.9.6 — 2026-11-23 (v0.096: step 2b)
 
