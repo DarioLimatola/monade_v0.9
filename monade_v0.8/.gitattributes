@@ -1,3 +1,0 @@
-* text=auto eol=lf
-# Windows scripts need CRLF line ends.
-*.cmd text eol=crlf
