@@ -30,6 +30,10 @@
 //! - [`spelling`]: the spelling of units never seen; the sinks of the coding events.
 //! - [`see`]: secondary escape estimation, the escape learned per class of context (0.9.7).
 //!
+//! New in 0.9.8:
+//!
+//! - [`signature`]: word signatures (plane 3 at recursion 2): 512 bits learned by random indexing.
+//!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
 #![forbid(unsafe_code)]
@@ -44,6 +48,7 @@ pub mod record;
 pub mod scars;
 pub mod score;
 pub mod see;
+pub mod signature;
 pub mod size;
 pub mod space;
 pub mod specs;

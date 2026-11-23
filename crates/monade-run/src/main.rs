@@ -15,6 +15,7 @@ mod runs;
 mod specchio;
 mod store;
 mod talk;
+mod words;
 
 use monade_core::origin::{Draft, State};
 use monade_core::specs::Specs;
@@ -39,6 +40,9 @@ USAGE
   monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB]
   monade-run bench   [--corpus C] --write-held FILE
+  monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
+                     [--keep all|nospace|words] [--center yes|no] [--near WORDS]
+                     [--gold FILE] [--out FILE]
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -80,6 +84,18 @@ USAGE
            --write-held FILE: writes the keys of the validation and test works of C
            (Wikidata id, else file stem; sorted, one per line) to FILE and stops,
            without training or measuring (the list for `learn --exclude`)
+  words    word signatures (plane 3, 512 bits each) learned by random indexing from the
+           training works of C (never validation or test): counts the units, keeps the K most
+           frequent (default 65536), and for each occurrence adds the index vectors of the
+           neighbours within ±N units (default 4; 1 to 8), turned by their position unless
+           --positions no; --keep: which units make the stream (default nospace: spaces and
+           line breaks dropped; words: letters only); --center yes reads each counter against
+           the corpus-wide one; --limit MB: at most MB megabytes of training text;
+           --near WORDS: prints the 8 nearest words (Hamming distance) of each word
+           of WORDS (separated by spaces or commas);
+           --gold FILE: measures T6 (prereg/v0.9.8.md, gold list prereg/t6-pairs.txt);
+           --out FILE: writes the signatures of the words (text, one per line: 128 hex
+           digits, count, word)
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
@@ -299,6 +315,24 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                 0,
             )?;
             bench_command(&a)
+        }
+        "words" => {
+            a.only(
+                &[
+                    "corpus",
+                    "limit",
+                    "top",
+                    "window",
+                    "positions",
+                    "keep",
+                    "center",
+                    "near",
+                    "gold",
+                    "out",
+                ],
+                0,
+            )?;
+            words_command(&a)
         }
         "help" | "--help" | "-h" => Ok(USAGE.to_string()),
         other => Err(CliError::Usage(format!("unknown command `{other}`"))),
@@ -715,6 +749,54 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         mindstore::save(&PathBuf::from(save), &mind)?;
     }
     Ok(out)
+}
+
+fn yes_no(a: &Args, name: &str, default: bool) -> Result<bool, CliError> {
+    match a.flag(name) {
+        None => Ok(default),
+        Some("yes") => Ok(true),
+        Some("no") => Ok(false),
+        Some(_) => Err(CliError::Usage(format!("--{name} is yes or no"))),
+    }
+}
+
+fn words_command(a: &Args) -> Result<String, CliError> {
+    use monade_core::signature::{Keep, Settings};
+    let d = Settings::default();
+    let keep = match a.flag("keep") {
+        None => d.keep,
+        Some(k) => Keep::parse(k)
+            .ok_or_else(|| CliError::Usage("--keep is all, nospace or words".into()))?,
+    };
+    let window = match number(a, "window")? {
+        None => d.window,
+        Some(w) => u8::try_from(w).unwrap_or(0),
+    };
+    let sig = Settings {
+        window,
+        positions: yes_no(a, "positions", d.positions)?,
+        keep,
+        top: number(a, "top")?.map_or(d.top, |k| usize::try_from(k).unwrap_or(0)),
+        center: yes_no(a, "center", d.center)?,
+        halve_after: d.halve_after,
+    };
+    sig.check().map_err(|e| CliError::Usage(e.to_string()))?;
+    let settings = words::Settings {
+        sig,
+        limit: number(a, "limit")?.map(|mb| mb << 20),
+        out: a.flag("out").map(PathBuf::from),
+        near: a
+            .flag("near")
+            .map(|n| {
+                n.split([' ', ','])
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        gold: a.flag("gold").map(PathBuf::from),
+    };
+    words::run(&corpus(a), &settings).map_err(CliError::Tool)
 }
 
 /// The command that runs the Python tools: `uv run --project tools monade-tools ARGS`.

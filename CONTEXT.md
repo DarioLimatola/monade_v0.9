@@ -86,6 +86,7 @@ crates/
     src/spelling.rs   spelling of units never seen; the sinks of the coding events
     src/see.rs        SEE: the escape learned per class of context (order, distinct units,
                       total); 576 cells, saved in the arena `see` (0.9.7)
+    src/signature.rs  0.9.8: word signatures (plane 3, one 512-bit block), random indexing
     src/mind.rs       v8: the reading cycle (units, contexts, vote with escape and
                       exclusion, surprise, score, inheritance, sleep, prediction), the
                       coder of a text, the arenas (`Mind::ARENAS`, 7 names)
@@ -102,6 +103,7 @@ crates/
                       plain PPM vs compressors, on held-out text with a fingerprint
     src/learn.rs      `learn`: the saved mind reads the training works (resumable)
     src/ppm.rs        the plain PPM baseline of `bench` (council 21)
+    src/words.rs      `words`: word signatures from a corpus, nearest words, T6
     src/talk.rs       the text of a prediction: probabilities, continuation, copy indicator
     src/specchio.rs   Specchio, the interface: one page on 127.0.0.1 (Mind, Read, Predict,
                       Bench, Checks, Foundations); commands only as POST + X-Monade: 1
