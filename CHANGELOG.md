@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.9.8 — (in progress)
+
+External code review, core state consistency (monade-core: `table.rs`, `mind.rs`, `see.rs`):
+
+- **Orphans (F-04, invalid coding).** When a branched context (or a node below one) gave way for
+  room, its children stayed; when the same key branched again they were found again, with links
+  the new totals did not count: intervals past the total, overlapping ones, duplicate units. A
+  collision-heavy property test (64 records per partition, deep splits, after every observation)
+  found broken intervals. Now a record gives way with its whole subtree; a leaf that branches
+  clears any stale record at its child keys (a mind saved by 0.9.7 may hold some until a sleep).
+- **Ghost totals (F-04).** A child that gave way stayed counted in its ancestors' totals and in
+  the head's distinct units until a sleep: valid, but wasted probability (dev bench: 40 681 of
+  111 564 branched contexts, 1.4% of their totals; with a 64 MB table 44 163 of 44 281, 41%).
+  Each child now keeps a link to its parent (index and digit, in free bits of the flags word;
+  checked by key before use; set again by every sleep), and its ancestors forget its total and
+  links when it gives way. Totals are exact after every observation (property-tested).
+- **Exclusion is a set (F-05).** A unit listed twice by one context was excluded twice: the
+  dictionary subtracted its count twice and a branched context its total twice (an interval
+  could cross into the next unit's). Each unit is now excluded once, everywhere.
+- **Bulk learning and SEE (F-02), a documented regime.** `learn_bulk` gives exactly the mind of
+  `read` except two arenas: `see` (SEE does not learn in bulk) and the measures of `state`; the
+  test now compares every other arena. Measured: SEE trained on the training text made the
+  held-out text cost more — exactly by `read` (trained 1.791, frozen 2.058) or replayed in bulk
+  without exclusion (1.791, 2.054) — than SEE left untrained (1.785, 2.049).
+- **Limits (F-16).** SEE: saved cells above the halving limit are refused, the escape product
+  saturates (at most 2⁴⁰), `d = 0` cannot underflow. Inheritance in 128 bits (no overflow at any
+  count). Property tests: SEE cells and escapes, inheritance bounded and monotone, node totals
+  saturating at `u32`, halving at 254 with exact totals, coder totals up to 2⁴⁸, every event of
+  a tiny mind under pressure valid with decode(encode(x)) == x.
+
+Dev bench (fingerprint `a7fc95ed9e1e7ced`; bits per character):
+
+| | 0.9.7 | 0.9.8 (this part) |
+|---|---|---|
+| monade after training | 1.787 (1.7878) | **1.784** (1.7849) |
+| monade frozen | 2.052 (2.0523) | **2.049** (2.0492) |
+| monade cold | 1.910 (1.9103) | 1.910 (1.9101) |
+| with a 64 MB table: trained / frozen | 2.070 / 2.334 | **1.958 / 2.223** |
+
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint

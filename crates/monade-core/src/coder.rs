@@ -258,6 +258,36 @@ mod tests {
         }
     }
 
+    proptest! {
+        /// Totals up to the limit, 2⁴⁸: the smallest and the largest intervals, at both ends,
+        /// round trip.
+        #[test]
+        fn totals_up_to_the_limit(events in proptest::collection::vec((0u64..=MAX_TOTAL, 0u64..=MAX_TOTAL, 0u8..4), 1..300)) {
+            let ev: Vec<(u64, u64, u64)> = events
+                .into_iter()
+                .map(|(t, x, kind)| {
+                    let total = (MAX_TOTAL - t % 1024).max(1);
+                    let (low, freq) = match kind {
+                        0 => (0, 1),
+                        1 => (total - 1, 1),
+                        2 => (0, total),
+                        _ => (x % total, 1),
+                    };
+                    (low, freq, total)
+                })
+                .collect();
+            let mut e = Encoder::new();
+            for &(l, f, t) in &ev { e.encode(l, f, t); }
+            let bytes = e.finish();
+            let mut d = Decoder::new(&bytes);
+            for &(l, f, t) in &ev {
+                let x = d.target(t);
+                prop_assert!(x >= l && x < l + f, "{x} not in [{l}, {})", l + f);
+                d.consume(l, f, t);
+            }
+        }
+    }
+
     #[test]
     fn large_totals_and_size() {
         let mut e = Encoder::new();
