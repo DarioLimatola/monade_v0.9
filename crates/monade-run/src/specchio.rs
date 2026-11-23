@@ -276,6 +276,7 @@ impl Specchio {
                 memory: gb << 30,
                 limit: None,
                 save_every: 2 << 30,
+                exclude: std::collections::BTreeSet::new(),
             };
             let progress = |line: String| lock(&job).text = line;
             learn::learn(&corpus, &dir, &mind, &s, &progress, &stop).unwrap_or_else(|e| e)
@@ -307,6 +308,7 @@ impl Specchio {
                 near,
                 memory: bench::BENCH_MEMORY_DEFAULT,
                 held: bench::HELD_DEFAULT,
+                mind: None,
             };
             match bench::run(&corpus, &s) {
                 Ok((out, _)) => out,

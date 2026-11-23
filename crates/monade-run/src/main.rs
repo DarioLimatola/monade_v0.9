@@ -34,9 +34,11 @@ USAGE
   monade-run predict TEXT [--mind M] [--length N]
   monade-run sleep   [--mind M]
   monade-run stats   [--mind M]
-  monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB]
+  monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no]
   monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB]
+  monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB]
+  monade-run bench   [--corpus C] --write-held FILE
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -55,7 +57,13 @@ USAGE
            saving as it goes; resumable (the works read are saved with the mind);
            the table of contexts has GB gigabytes (default 6, fixed): when full the weakest
            records give way; 8 threads learn, one per partition;
-           reads .txt and .txt.zst (the corpus of `tools corpus build`)
+           reads .txt and .txt.zst (the corpus of `tools corpus build`);
+           --limit MB: at most MB megabytes in this run (a new run goes on from there,
+           so runs of 20, 80, 400 MB make a mind of 500 MB);
+           --exclude FILE: never reads the works whose key is listed in FILE (one per
+           line, as written by `bench --write-held`); the key of a work is the Wikidata
+           id in its file name (Q and digits, between non-alphanumeric characters), else
+           its file name without .txt / .txt.zst; says how many works were skipped
   bench    bits per character on the held-out works of corpus C (folder of .txt,
            one work per file; default: <data>\\corpus, made by `tools library export`) against gzip; validation split unless --unseal yes
            (the sealed test split: only the author opens it); sleeps every K
@@ -65,7 +73,13 @@ USAGE
            is real bytes, decoded back; plain PPM is the baseline without scores;
            --memory GB: table of the trained mind (default 3);
            --held MB: size of the held-out text measured (default 16), fixed order,
-           with a fingerprint (same fingerprint = same bytes = comparable numbers)
+           with a fingerprint (same fingerprint = same bytes = comparable numbers);
+           --mind M: no training: starts from the mind saved in M (made by `learn`)
+           and measures the same held-out works; M is never written (not with
+           --limit, --sleep-every or --save); --memory then bounds only the cold minds;
+           --write-held FILE: writes the keys of the validation and test works of C
+           (Wikidata id, else file stem; sorted, one per line) to FILE and stops,
+           without training or measuring (the list for `learn --exclude`)
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
@@ -265,7 +279,7 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
             specchio_command(&a)
         }
         "learn" => {
-            a.only(&["corpus", "mind", "memory", "limit"], 0)?;
+            a.only(&["corpus", "mind", "memory", "limit", "exclude"], 0)?;
             learn_command(&a)
         }
         "bench" => {
@@ -279,6 +293,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "near",
                     "memory",
                     "held",
+                    "mind",
+                    "write-held",
                 ],
                 0,
             )?;
@@ -598,6 +614,10 @@ fn learn_command(a: &Args) -> Result<String, CliError> {
         memory: memory(a)?,
         limit: number(a, "limit")?.map(|mb| mb << 20),
         save_every: 2 << 30,
+        exclude: match a.flag("exclude") {
+            Some(f) => learn::read_exclude(std::path::Path::new(f)).map_err(CliError::Tool)?,
+            None => std::collections::BTreeSet::new(),
+        },
     };
     let stop = std::sync::atomic::AtomicBool::new(false);
     let progress = |line: String| eprint!("\r{line}   ");
@@ -618,7 +638,60 @@ fn specchio_command(a: &Args) -> Result<String, CliError> {
     Ok(String::new())
 }
 
+/// `bench --write-held FILE`: the keys of the held-out works (validation and test) of the
+/// corpus, one per line, written to FILE; nothing is trained or measured.
+fn write_held(a: &Args, file: &str) -> Result<String, CliError> {
+    a.only(&["corpus", "write-held"], 0)
+        .map_err(|_| CliError::Usage("--write-held goes only with --corpus".into()))?;
+    let corpus = corpus(a);
+    bench::ready(&corpus).map_err(CliError::Tool)?;
+    let all =
+        bench::works(&corpus).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))?;
+    let ids = bench::held_ids(&all);
+    let count = |s: &str| all.iter().filter(|w| bench::split(w.bucket) == s).count();
+    let mut text = String::new();
+    for id in &ids {
+        text.push_str(id);
+        text.push('\n');
+    }
+    let path = PathBuf::from(file);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CliError::Store(StoreError::Io(parent.to_path_buf(), e)))?;
+    }
+    std::fs::write(&path, text).map_err(|e| CliError::Store(StoreError::Io(path.clone(), e)))?;
+    Ok(format!(
+        "held-out list: {} ids ({} validation and {} test works of {}) written to {}\n",
+        ids.len(),
+        count("validation"),
+        count("test"),
+        corpus.display(),
+        path.display()
+    ))
+}
+
 fn bench_command(a: &Args) -> Result<String, CliError> {
+    if let Some(file) = a.flag("write-held") {
+        return write_held(a, file);
+    }
+    let from = a.flag("mind").map(PathBuf::from);
+    if let Some(m) = &from {
+        if let Some(f) = ["limit", "sleep-every", "save"]
+            .into_iter()
+            .find(|f| a.flag(f).is_some())
+        {
+            return Err(CliError::Usage(format!(
+                "--{f} does not go with --mind (bench neither trains nor saves a loaded mind)"
+            )));
+        }
+        if !mindstore::exists(m) {
+            return Err(CliError::Usage(format!(
+                "no mind in {}: run `learn --mind {}` first",
+                m.display(),
+                m.display()
+            )));
+        }
+    }
     self_test(a)?;
     let corpus = corpus(a);
     bench::ready(&corpus).map_err(CliError::Tool)?;
@@ -634,6 +707,7 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         near: number(a, "near")?.map_or(0, |d| d.min(64) as u32),
         memory: number(a, "memory")?.map_or(bench::BENCH_MEMORY_DEFAULT, |gb| gb.max(1) << 30),
         held: number(a, "held")?.map_or(bench::HELD_DEFAULT, |mb| mb.max(1) << 20),
+        mind: from,
     };
     let (out, mind) = bench::run(&corpus, &settings)
         .map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))?;
@@ -840,6 +914,54 @@ mod tests {
         assert!(out.contains("sleeps    1"), "{out}");
         let _ = std::fs::remove_dir_all(&m);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn bench_write_held_and_mind_flags() {
+        let d = temp("held-found");
+        let corpus = temp("held-corpus");
+        std::fs::create_dir_all(corpus.join("en")).unwrap();
+        for i in 0..40 {
+            std::fs::write(
+                corpus.join("en").join(format!("en-Q{i}.txt")),
+                format!("work {i}"),
+            )
+            .unwrap();
+        }
+        let file = temp("held-list").join("held.txt");
+        let c = corpus.display().to_string();
+        let f = file.display().to_string();
+        let day = "2026-11-23";
+        let out = run(
+            &args(&["bench", "--corpus", &c, "--write-held", &f], &d),
+            day,
+        )
+        .unwrap();
+        assert!(out.starts_with("held-out list: "), "{out}");
+        let all = bench::works(&corpus).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let listed: Vec<&str> = text.lines().collect();
+        assert_eq!(listed, bench::held_ids(&all));
+        assert!(listed.iter().all(|k| k.starts_with('Q')));
+        // --write-held goes only with --corpus; --mind refuses training flags and a missing mind.
+        let bad = |v: &[&str]| run(&args(v, &d), day).is_err();
+        assert!(bad(&["bench", "--write-held", &f, "--held", "2"]));
+        let none = temp("held-no-mind").display().to_string();
+        assert!(bad(&["bench", "--corpus", &c, "--mind", &none]));
+        assert!(bad(&[
+            "bench", "--corpus", &c, "--mind", &none, "--limit", "1"
+        ]));
+        assert!(bad(&[
+            "learn",
+            "--corpus",
+            &c,
+            "--mind",
+            &none,
+            "--exclude",
+            &none
+        ]));
+        let _ = std::fs::remove_dir_all(&corpus);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

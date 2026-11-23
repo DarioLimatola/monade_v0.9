@@ -6,6 +6,12 @@
 //! The mind reads the training works, then the held-out works; the surprise on the
 //! held-out works, in bits per character, is the measure (prequential: every unit
 //! is predicted before it is seen).
+//!
+//! With [`Settings::mind`] the bench starts from a saved mind (made by `learn`) instead of
+//! training one: the held-out measure is the same, with the same fingerprint, and the loaded
+//! mind is never saved back. [`held_ids`] lists the held-out works (validation and test) by
+//! their key ([`work_key`]: the Wikidata id, else the file stem), so that `learn --exclude`
+//! can keep them out of another corpus.
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -41,6 +47,49 @@ pub fn bucket(id: &str) -> u8 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&h.as_bytes()[..8]);
     (u64::from_le_bytes(b) % 10) as u8
+}
+
+/// The Wikidata id in a file name (`Q` and digits, alone between word boundaries), if any.
+/// A word character is an ASCII letter or digit; the first such id is taken
+/// (`en-Q1165434.txt` → `Q1165434`; `hQ12.txt` → none).
+pub fn wikidata_id(name: &str) -> Option<&str> {
+    let b = name.as_bytes();
+    let word = |i: usize| b.get(i).is_some_and(u8::is_ascii_alphanumeric);
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'Q' || (i > 0 && word(i - 1)) {
+            continue;
+        }
+        let digits = b[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
+        let end = i + 1 + digits;
+        if digits > 0 && !word(end) {
+            return Some(&name[i..end]);
+        }
+    }
+    None
+}
+
+/// The key of a work, for lists of works across corpora: the Wikidata id in its file name if
+/// there is one, else the file name without `.txt` or `.txt.zst` (`en/en-Q42.txt` → `Q42`;
+/// `it/Inferno.txt.zst` → `Inferno`). The folders of the id do not count.
+pub fn work_key(id: &str) -> String {
+    let name = id.rsplit(['/', '\\']).next().unwrap_or(id);
+    if let Some(q) = wikidata_id(name) {
+        return q.to_string();
+    }
+    let stem = name.strip_suffix(".zst").unwrap_or(name);
+    stem.strip_suffix(".txt").unwrap_or(stem).to_string()
+}
+
+/// The keys of the held-out works of a corpus (validation and test), sorted, without repeats.
+pub fn held_ids(all: &[Work]) -> Vec<String> {
+    let mut ids: Vec<String> = all
+        .iter()
+        .filter(|w| split(w.bucket) != "training")
+        .map(|w| work_key(&w.id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Whether a file is a work: `.txt`, or `.txt.zst` (compressed by the corpus builder).
@@ -160,8 +209,12 @@ pub struct Settings {
     pub near: u32,
     /// Largest size of the held-out text measured, in bytes (the frozen benchmark).
     pub held: u64,
-    /// Bytes of the table of the trained mind (fixed; when full, the weakest records give way).
+    /// Bytes of the table of the trained mind (fixed; when full, the weakest records give way);
+    /// also the ceiling of the table of the cold minds.
     pub memory: u64,
+    /// Start from the mind saved in this folder (made by `learn`) instead of training one; the
+    /// loaded mind is never saved back.
+    pub mind: Option<PathBuf>,
 }
 
 /// The table of the saved mind (`learn`, Specchio): 6 GB, fixed (16 GB of RAM leave room
@@ -241,8 +294,24 @@ fn fmt_milli(m: u64) -> String {
 pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let all = works(dir)?;
     let held = if s.unseal { "test" } else { "validation" };
-    eprintln!("bench: allocating training mind ({} MB)", s.memory >> 20);
-    let mut mind = Mind::with_memory(s.memory);
+    let (mut mind, train_works) = match &s.mind {
+        Some(m) => {
+            if !crate::mindstore::exists(m) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no mind in {}: run `learn` first", m.display()),
+                ));
+            }
+            eprintln!("bench: loading the mind in {}", m.display());
+            let mind =
+                crate::mindstore::load(m).map_err(|e| std::io::Error::other(e.to_string()))?;
+            (mind, Vec::new())
+        }
+        None => {
+            eprintln!("bench: allocating training mind ({} MB)", s.memory >> 20);
+            (Mind::with_memory(s.memory), training(&all))
+        }
+    };
     mind.set_near(s.near);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
@@ -251,8 +320,25 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let start = Instant::now();
     let mut n_train = 0u64;
     let mut last_progress_ms = 0u128;
-    let train_works = training(&all);
-    eprintln!("bench: training start");
+    // Said before the held-out works are read (the mind learns while it reads them).
+    let from_mind = s.mind.as_ref().map(|m| {
+        let st = mind.stats();
+        let learned = crate::mindstore::load_learned(m)
+            .map(|b| String::from_utf8_lossy(&b).lines().count())
+            .unwrap_or(0);
+        format!(
+            "training    none, mind from {} ({} units · {} contexts · {} links · {learned} works learned · table {} MB)",
+            m.display(),
+            st.units,
+            st.contexts,
+            st.links,
+            mind.memory_bytes() >> 20
+        )
+    });
+    match &from_mind {
+        Some(line) => eprintln!("bench: {line}"),
+        None => eprintln!("bench: training start"),
+    }
     for item in prefetch(&train_works) {
         if s.limit.is_some_and(|l| read_bytes >= l) {
             break;
@@ -361,14 +447,21 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         env!("CARGO_PKG_VERSION"),
         dir.display()
     );
-    let _ = writeln!(
-        out,
-        "training    {n_train} works · {} characters · {} MB/s (8 threads) · {} s · {sleeps} sleeps · {evicted} records given way for room · table {} MB",
-        train.chars,
-        f64_free_mb_s(read_bytes, train_ms),
-        train_ms / 1000,
-        mind.memory_bytes() >> 20
-    );
+    match from_mind {
+        Some(line) => {
+            let _ = writeln!(out, "{line}");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "training    {n_train} works · {} characters · {} MB/s (8 threads) · {} s · {sleeps} sleeps · {evicted} records given way for room · table {} MB",
+                train.chars,
+                f64_free_mb_s(read_bytes, train_ms),
+                train_ms / 1000,
+                mind.memory_bytes() >> 20
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "{held:<11} {n_eval} works · {} characters · {} units ({} new) · first choice right {}‰ · {} s\nbenchmark   fingerprint {fingerprint} (the same fingerprint means the same held-out bytes: numbers compare)",
@@ -460,6 +553,91 @@ mod tests {
     }
 
     #[test]
+    fn work_keys() {
+        assert_eq!(wikidata_id("en-Q1165434.txt"), Some("Q1165434"));
+        assert_eq!(wikidata_id("Q42.txt.zst"), Some("Q42"));
+        assert_eq!(wikidata_id("Title (Q7) 2.txt"), Some("Q7"));
+        assert_eq!(wikidata_id("a_Q9"), Some("Q9"));
+        // Not at a word boundary, or no digits: no id.
+        assert_eq!(wikidata_id("hQ12.txt"), None);
+        assert_eq!(wikidata_id("Q12a.txt"), None);
+        assert_eq!(wikidata_id("Quijote.txt"), None);
+        assert_eq!(wikidata_id("Q"), None);
+        assert_eq!(wikidata_id("xQ1-Q2"), Some("Q2"));
+        assert_eq!(wikidata_id("è-Q3"), Some("Q3"));
+        assert_eq!(work_key("en/en-Q1165434.txt"), "Q1165434");
+        assert_eq!(work_key("de\\Q5.txt.zst"), "Q5");
+        assert_eq!(work_key("it/h0123abcd.txt.zst"), "h0123abcd");
+        assert_eq!(work_key("it/Inferno.txt"), "Inferno");
+        assert_eq!(work_key("Inferno"), "Inferno");
+    }
+
+    #[test]
+    fn held_ids_are_validation_and_test() {
+        let all: Vec<Work> = (0..200)
+            .map(|i| {
+                let id = format!("en/en-Q{i}.txt");
+                Work {
+                    bucket: bucket(&id),
+                    path: PathBuf::from(&id),
+                    id,
+                }
+            })
+            .collect();
+        let ids = held_ids(&all);
+        let held = all.iter().filter(|w| split(w.bucket) != "training").count();
+        assert_eq!(ids.len(), held);
+        assert!(ids.windows(2).all(|p| p[0] < p[1]), "sorted, no repeats");
+        for w in &all {
+            let listed = ids.binary_search(&work_key(&w.id)).is_ok();
+            assert_eq!(listed, split(w.bucket) != "training", "{}", w.id);
+        }
+    }
+
+    #[test]
+    fn bench_from_a_saved_mind() {
+        let d = std::env::temp_dir().join(format!("monade-bench-mind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let corpus = d.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        let line = "Nel mezzo del cammin di nostra vita mi ritrovai per una selva oscura.\n";
+        for i in 0..40 {
+            std::fs::write(corpus.join(format!("it-Q{i}.txt")), line.repeat(3)).unwrap();
+        }
+        let s = |mind: Option<PathBuf>| Settings {
+            unseal: false,
+            sleep_every: None,
+            limit: None,
+            near: 0,
+            memory: 64 << 20,
+            held: HELD_DEFAULT,
+            mind,
+        };
+        let saved = d.join("mind");
+        // No mind there: an error, not a new mind.
+        assert!(run(&corpus, &s(Some(saved.clone()))).is_err());
+        let mut m = Mind::with_memory(64 << 20);
+        m.learn_bulk(&line.repeat(20));
+        crate::mindstore::save(&saved, &m).unwrap();
+        let before = crate::mindstore::current(&saved);
+        let (out, _) = run(&corpus, &s(Some(saved.clone()))).unwrap();
+        assert!(out.contains("training    none, mind from"), "{out}");
+        assert!(out.contains("decoded identical"), "{out}");
+        // The same held-out works as a bench that trains: the same fingerprint.
+        let (trained, _) = run(&corpus, &s(None)).unwrap();
+        let print = |o: &str| {
+            o.split("fingerprint ")
+                .nth(1)
+                .map(|t| t[..16].to_string())
+                .unwrap()
+        };
+        assert_eq!(print(&out), print(&trained));
+        // The loaded mind is never saved back.
+        assert_eq!(crate::mindstore::current(&saved), before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn bench_on_a_tiny_corpus() {
         let d = std::env::temp_dir().join(format!("monade-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -486,6 +664,7 @@ mod tests {
             near: 0,
             memory: 64 << 20,
             held: HELD_DEFAULT,
+            mind: None,
         };
         let (out, _) = run(&d, &s).unwrap();
         assert!(out.contains("verdict"), "{out}");
