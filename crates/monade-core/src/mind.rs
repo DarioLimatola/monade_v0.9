@@ -1,4 +1,4 @@
-//! The mind of 0.8.0: the reading cycle, prediction, score, sleep and code length.
+//! The mind of 0.9.7: the reading cycle, prediction, score, sleep and code length.
 //!
 //! The cycle, for every unit of the input:
 //!
@@ -10,15 +10,20 @@
 //! 3. virtualization: when the longest exact context was never seen, the nearest
 //!    known context by Hamming distance of its sketch can take its place
 //!    ([`Mind::set_near`]; off by default);
-//! 4. the contexts vote, from the longest to the shortest (escape and exclusion,
-//!    as in PPM, method C); a unit never seen is spelled byte by byte;
+//! 4. the contexts vote, from the longest to the shortest, as in PPM: each with an escape
+//!    learned per class of context (SEE, [`crate::see`], starting from method C), and after an
+//!    escape the units already offered are excluded (contexts of up to [`EXCLUDE_MAX`] units);
+//!    a unit never seen is spelled byte by byte; or, with [`Mind::set_mixer`] (0.9.8), every
+//!    order predicts together, bit by bit ([`crate::mixer`]);
 //! 5. the surprise is the code length of what really came, in bits (integers, Q16);
-//! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
-//!    if wrong, −1 in the context that made it; a new link starts low (2);
-//! 7. sleep (0.9.7): no score is lowered; only when the table is nearly full are the weakest
-//!    links deleted, from the lowest score upward, until it has room again; each deletion
-//!    leaves a scar, and a scarred link comes back at its second sighting
-//!    ([`crate::table`]).
+//! 6. score: the unit that came +1 (up to 254) in every context; a wrong first choice counts
+//!    one error in its context (decision 2C), never −1 to a score; a new link starts at 2, the
+//!    first link of a new context higher, from the order-0 count of its unit (information
+//!    inheritance, 0.9.7);
+//! 7. sleep (0.9.7): no score is lowered; unreliable contexts (2C) are removed; only when a
+//!    partition of the table is more than 90 % full are the weakest links deleted, from the
+//!    lowest score upward, until it is at most 75 % full; each deletion leaves a scar, and a
+//!    scarred link comes back at its second sighting ([`crate::table`]).
 //!
 //! Every context holds at most 8 links (1:8), each a unit with its score.
 //! The code length is proven by a real coder ([`Mind::encode`], [`Mind::decode`]):
@@ -38,6 +43,7 @@
 use crate::atom::{input_gates, route, CharClass, Tensor8};
 use crate::coder::{Decoder, Encoder, Fenwick};
 use crate::mix::{cost_q16, fixed_map, mix64, FixedMap};
+use crate::mixer::{Io, Mixer, Probe, Trie};
 use crate::scars::Scars;
 use crate::score::Score;
 use crate::see::See;
@@ -228,6 +234,8 @@ pub struct Mind {
     near_max: u32,
     cumulative: Fenwick,
     see: See,
+    mixer: Mixer,
+    mixed: bool,
 }
 
 /// The table of a new mind made with [`Mind::new`]: 4 MB (tests, small texts).
@@ -258,6 +266,22 @@ pub fn context_keys(history: &[u32]) -> Vec<u64> {
             mix64(acc ^ ((i + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         })
         .collect()
+}
+
+/// The initial score of a unit (count `count`, already including this sighting) in a new
+/// context, from a dictionary of `units` units and total count `total` (see
+/// [`Mind`]'s inheritance): from 2 (rare) to 125, never more however large the numbers.
+fn inherit(count: u32, total: u64, units: u64) -> Score {
+    let cf = u128::from(count.saturating_sub(1));
+    let s0 = u128::from(total.saturating_add(units))
+        .saturating_sub(cf)
+        .max(1);
+    let v = if 2 * cf <= s0 {
+        u128::from(5 * cf > s0)
+    } else {
+        (2 * cf + 3 * s0 - 1) / (2 * s0)
+    };
+    Score::new((2 + v).min(125) as u8)
 }
 
 /// The key of the context of `order` units at the end of `history` (bound by permutation and XOR).
@@ -315,6 +339,27 @@ impl Mind {
             near_max: NEAR_DEFAULT,
             cumulative: Fenwick::new(),
             see: See::new(),
+            mixer: Mixer::new(),
+            mixed: false,
+        }
+    }
+
+    /// Codes with the octal mixer ([`crate::mixer`], 0.9.8) instead of the vote with escapes.
+    /// Not saved (the mixer's learned state is: arena `mixer`); encoder and decoder must agree.
+    pub fn set_mixer(&mut self, on: bool) {
+        self.mixed = on;
+    }
+
+    /// Whether the octal mixer codes ([`Mind::set_mixer`]).
+    pub fn mixer(&self) -> bool {
+        self.mixed
+    }
+
+    /// The dictionary trie of the mixer: the one kept, or one built now into `own`.
+    fn trie<'a>(&'a self, own: &'a mut Option<Trie>) -> &'a Trie {
+        match self.mixer.trie() {
+            Some(t) => t,
+            None => own.get_or_insert_with(|| Trie::build(&self.counts)),
         }
     }
 
@@ -380,6 +425,8 @@ impl Mind {
         let mut r = Reading::default();
         let mut history = self.history.clone();
         let Vote { mut ex, mut view } = Vote::default();
+        let mut own = None;
+        let mut trace = Vec::new();
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
@@ -387,6 +434,24 @@ impl Mind {
             let chain = self.chain(&history);
             if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
                 r.hits += 1;
+            }
+            if self.mixed {
+                let mut m = Measure(0);
+                trace.clear();
+                let trie = self.trie(&mut own);
+                let io = &mut Io::Put(&mut m);
+                self.mixer
+                    .code(trie, &self.contexts, &chain, id, io, &mut trace);
+                r.cost_q16 += m.0;
+                if id.is_none() {
+                    r.cost_q16 += self.spelling.spell_frozen(unit);
+                    r.novel += 1;
+                }
+                history.push(id.unwrap_or(u32::MAX));
+                if history.len() > MAX_ORDER {
+                    history.remove(0);
+                }
+                continue;
             }
             ex.clear();
             let mut done = false;
@@ -517,6 +582,19 @@ impl Mind {
         if id.is_some() && first.map(|f| f.1) == id {
             r.hits = 1;
         }
+        if self.mixed {
+            let io = &mut Io::Put(sink);
+            if self
+                .mixer
+                .unit(&self.contexts, &self.counts, &chain, id, io)
+                .is_none()
+            {
+                self.spelling.spell(unit, sink);
+                r.novel = 1;
+            }
+            self.learn(&chain, first, unit);
+            return r;
+        }
         let Vote { ex, view } = vote;
         ex.clear();
         let mut found = false;
@@ -567,6 +645,18 @@ impl Mind {
         let corrupt = || MindError("coded text is corrupt".into());
         let chain = self.chain(&self.history);
         let first = self.first_choice(&chain);
+        if self.mixed {
+            let io = &mut Io::Get(dec);
+            let unit = match self
+                .mixer
+                .unit(&self.contexts, &self.counts, &chain, None, io)
+            {
+                Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
+                None => String::from_utf8(self.spelling.unspell(dec)).map_err(|_| corrupt())?,
+            };
+            self.learn(&chain, first, &unit);
+            return Ok(unit);
+        }
         let Vote { ex, view } = vote;
         ex.clear();
         let mut id = None;
@@ -630,22 +720,24 @@ impl Mind {
 
     /// Learning after one unit: dictionary, penalty of a wrong first choice, links, history.
     fn learn(&mut self, chain: &[(i8, u64)], first: Option<(u64, u32)>, unit: &str) {
-        let id = match self.index.get(unit) {
-            Some(&i) => i,
+        let (id, new) = match self.index.get(unit) {
+            Some(&i) => (i, false),
             None => {
                 let i = self.units.len() as u32;
                 self.units.push(unit.to_string());
                 self.counts.push(0);
                 self.cumulative.push(0);
                 self.index.insert(unit.to_string(), i);
-                i
+                (i, true)
             }
         };
-        if self.counts[id as usize] < u32::MAX {
+        let counted = self.counts[id as usize] < u32::MAX;
+        if counted {
             self.counts[id as usize] += 1;
             self.cumulative.add(id as usize, 1);
             self.total += 1;
         }
+        self.mixer.observe(id, new, counted);
         // Decision 2C: no penalty on the counts; each context counts its own errors (table).
         let _ = first;
         let init = self.inherited(id);
@@ -669,18 +761,12 @@ impl Mind {
     /// (D. Shkarin): a frequent unit enters a new context already strong. Read and bulk
     /// learning compute it at the same moment, so they still give the same mind.
     fn inherited(&self, id: u32) -> Score {
-        let cf = u64::from(self.counts[id as usize]).saturating_sub(1);
-        let s0 = (self.total + self.units.len() as u64)
-            .saturating_sub(cf)
-            .max(1);
-        let v = if 2 * cf <= s0 {
-            u64::from(5 * cf > s0)
-        } else {
-            (2 * cf + 3 * s0 - 1) / (2 * s0)
-        };
-        Score::new((2 + v).min(125) as u8)
+        inherit(
+            self.counts[id as usize],
+            self.total,
+            self.units.len() as u64,
+        )
     }
-
     /// The history of a prompt (units unknown to the mind break nothing: their contexts are empty).
     fn history_of(&self, prompt: &str) -> Vec<u32> {
         let us = units(prompt);
@@ -711,7 +797,20 @@ impl Mind {
     }
 
     /// The probability of a known unit after a chain, in Q32 (integers only).
-    fn probability_q32(&self, chain: &[(i8, u64)], id: u32, vote: &mut Vote) -> u64 {
+    fn probability_q32(
+        &self,
+        chain: &[(i8, u64)],
+        id: u32,
+        vote: &mut Vote,
+        mixed: Option<&Trie>,
+    ) -> u64 {
+        if let Some(trie) = mixed {
+            let mut p = Probe(1 << 32);
+            let io = &mut Io::Put(&mut p);
+            self.mixer
+                .code(trie, &self.contexts, chain, Some(id), io, &mut Vec::new());
+            return p.0 as u64;
+        }
         let mut p: u128 = 1 << 32;
         let Vote { ex, view } = vote;
         ex.clear();
@@ -755,10 +854,12 @@ impl Mind {
             }
         }
         let mut vote = Vote::default();
+        let mut own = None;
+        let mixed = self.mixed.then(|| self.trie(&mut own));
         let mut out: Vec<(u64, Candidate)> = ids
             .into_iter()
             .map(|(id, order, c)| {
-                let p = self.probability_q32(&chain, id, &mut vote);
+                let p = self.probability_q32(&chain, id, &mut vote, mixed);
                 (
                     p,
                     Candidate {
@@ -832,10 +933,27 @@ impl Mind {
         self.contexts.evicted()
     }
 
-    /// Reads a text into the mind without measuring it: the same learning as
-    /// [`Mind::read`] (the same mind comes out), but the contexts are updated by 8 threads,
-    /// one per partition. For large corpora.
+    /// Reads a text into the mind without measuring it, for large corpora: the contexts are
+    /// updated by 8 threads, one per partition.
+    ///
+    /// The contract (0.9.8): the dictionary, the contexts, the nearest contexts, the spelling,
+    /// the scars and the history come out exactly as after [`Mind::read`]. Bulk learning is a
+    /// regime of its own in two things: nothing is measured (the measures of life in the arena
+    /// `state` do not move), and SEE does not learn (the arena `see` does not move). SEE learns
+    /// from the vote, with its exclusions, which the threads do not share. Measured at the dev
+    /// bench (CHANGELOG 0.9.8): SEE trained during training, exactly (by [`Mind::read`]) or
+    /// replayed in bulk without exclusion, made the held-out text cost more than SEE left to
+    /// learn on the text it is measured on.
+    ///
+    /// The octal mixer learns only by coding, so bulk learning does not teach it either (0.9.8:
+    /// reading the last 4096 or 32768 units of every work one by one, for it to learn, was
+    /// measured and gained at most 0.007 bits per character frozen, 0.001 after training, for
+    /// much slower learning). Its dictionary trie follows the dictionary if the mixer is on
+    /// and has one; otherwise it is dropped (rebuilt when needed).
     pub fn learn_bulk(&mut self, text: &str) -> Reading {
+        if !self.mixed {
+            self.mixer.forget();
+        }
         let mut r = Reading::default();
         let mut obs: Vec<(u64, u32, Score)> = Vec::with_capacity(1 << 22);
         let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32, Score)>| {
@@ -862,11 +980,13 @@ impl Mind {
                 self.index.insert(unit, i);
                 i
             });
-            if self.counts[id as usize] < u32::MAX {
+            let counted = self.counts[id as usize] < u32::MAX;
+            if counted {
                 self.counts[id as usize] += 1;
                 self.cumulative.add(id as usize, 1);
                 self.total += 1;
             }
+            self.mixer.observe(id, known.is_none(), counted);
             let top = self.history.len().min(MAX_ORDER);
             let init = self.inherited(id);
             for order in (1..=top).rev() {
@@ -934,8 +1054,8 @@ impl Mind {
     }
 
     /// The names of the arenas, in the order they are written and read.
-    pub const ARENAS: [&'static str; 7] = [
-        "units", "contexts", "near", "spelling", "scars", "state", "see",
+    pub const ARENAS: [&'static str; 8] = [
+        "units", "contexts", "near", "spelling", "scars", "state", "see", "mixer",
     ];
 
     /// Writes one arena (canonical: the same mind gives the same bytes).
@@ -1003,6 +1123,7 @@ impl Mind {
                     w.write_all(&n.to_le_bytes())?;
                 }
             }
+            "mixer" => self.mixer.write(w)?,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown arena")),
         }
         Ok(())
@@ -1094,6 +1215,13 @@ impl Mind {
                     cells.push((e, n));
                 }
                 self.see = See::from_cells(cells).ok_or_else(bad)?;
+            }
+            "mixer" => {
+                if size != Mixer::BYTES {
+                    return Err(bad());
+                }
+                self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
+                rd.left = 0;
             }
             _ => return Err(MindError(format!("unknown arena {name}"))),
         }
@@ -1277,8 +1405,10 @@ mod tests {
         let (bytes, r) = a.encode(&text);
         let mut b = Mind::new();
         assert_eq!(b.decode(&bytes).unwrap(), text);
-        // The decoder learned exactly as the encoder (the state arena also holds the measures).
-        assert!(a.to_arenas()[..5] == b.to_arenas()[..5]);
+        // The decoder learned exactly as the encoder, SEE included (the arena `state` also
+        // holds the measures, which differ: the decoder does not measure).
+        assert_eq!(arenas_but(&a, &["state"]), arenas_but(&b, &["state"]));
+        assert_eq!(a.history, b.history);
         // The real size matches the measured code length (8 bytes of header, 8 of flush).
         let measured = r.cost_q16 >> 16;
         let real = (bytes.len() as u64 - 16) * 8;
@@ -1303,6 +1433,127 @@ mod tests {
         assert!(m.contexts.contains(key));
     }
 
+    /// A sink that encodes and checks every event: `0 < freq`, `low + freq ≤ total ≤ 2⁴⁸`.
+    struct Checked(Writing, Vec<(u64, u64, u64)>);
+
+    impl Sink for Checked {
+        fn wants_low(&self) -> bool {
+            true
+        }
+        fn event(&mut self, low: u64, freq: u64, total: u64) {
+            if freq > 0 && low + freq <= total && total <= crate::coder::MAX_TOTAL {
+                self.0.event(low, freq, total);
+            } else {
+                self.1.push((low, freq, total));
+            }
+        }
+    }
+
+    /// Encodes `text` unit by unit with a mind of `bytes`, checking every event, sleeping
+    /// every `sleep` units; decodes it with a second mind that sleeps at the same units.
+    fn checked_round_trip(text: &str, bytes: u64, sleep: usize) -> Result<(), String> {
+        let us = units(text);
+        let mut a = Mind::with_memory(bytes);
+        let mut sink = Checked(Writing(0, Encoder::new()), Vec::new());
+        let mut vote = Vote::default();
+        for (n, u) in us.iter().enumerate() {
+            a.step(u, &mut sink, &mut vote);
+            if let Some(bad) = sink.1.first() {
+                return Err(format!("unit {n} {u:?}: event {bad:?} (low, freq, total)"));
+            }
+            if (n + 1) % sleep == 0 {
+                a.sleep();
+            }
+        }
+        let coded = sink.0 .1.finish();
+        let mut b = Mind::with_memory(bytes);
+        let mut dec = Decoder::new(&coded);
+        for (n, u) in us.iter().enumerate() {
+            let got = b.decode_unit(&mut dec, &mut vote).map_err(|e| e.0)?;
+            if got != *u {
+                return Err(format!("unit {n}: decoded {got:?}, not {u:?}"));
+            }
+            if (n + 1) % sleep == 0 {
+                b.sleep();
+            }
+        }
+        if arenas_but(&a, &["state"]) != arenas_but(&b, &["state"]) {
+            return Err("the decoder learned another mind".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tiny_mind_under_pressure_codes_every_unit_validly() {
+        // 64 records per partition: records give way all the time, branched contexts too.
+        let text: String = (0..6000u64)
+            .map(|i| {
+                let r = mix64(i / 3);
+                format!(
+                    "w{} ",
+                    if r.is_multiple_of(4) {
+                        i % 9
+                    } else {
+                        (r >> 8) % 300
+                    }
+                )
+            })
+            .collect();
+        checked_round_trip(&text, 1 << 12, 997).unwrap();
+        checked_round_trip(&text, 1 << 16, usize::MAX).unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// Collisions everywhere, at the level of the mind: a table of 64 records per partition,
+        /// few distinct words, repeated runs (deep contexts that branch and give way), sleeps.
+        /// Every event of every unit is a valid interval and decode(encode(x)) == x.
+        #[test]
+        fn tiny_minds_code_validly(
+            words in proptest::collection::vec((0u32..120, 0u8..4), 1..700),
+            sleep in 50usize..400,
+        ) {
+            let mut text = String::new();
+            for &(w, rep) in &words {
+                for _ in 0..=rep {
+                    text.push_str(&format!("w{w} x{} ", w % 7));
+                }
+            }
+            if let Err(m) = checked_round_trip(&text, 1 << 12, sleep) {
+                prop_assert!(false, "{}", m);
+            }
+        }
+    }
+
+    #[test]
+    fn inheritance_at_the_limits() {
+        // A unit seen once (or a count of 0) inherits nothing; the strongest start is 125.
+        assert_eq!(inherit(1, 1, 1), Score::INITIAL);
+        assert_eq!(inherit(0, 0, 0), Score::INITIAL);
+        assert_eq!(inherit(u32::MAX, u64::from(u32::MAX), 1).get(), 125);
+        assert_eq!(inherit(u32::MAX, u64::MAX, u64::MAX), Score::INITIAL);
+        // Half of the dictionary: the first step above 1 (PPMd's rule).
+        assert_eq!(inherit(51, 100, 0).get(), 2 + 2);
+    }
+
+    proptest! {
+        /// Inheritance never overflows, stays in 2 ..= 125, and grows with the count.
+        #[test]
+        fn inheritance_is_bounded_and_monotone(
+            count in 0u32..=u32::MAX,
+            extra in 0u64..=u64::MAX,
+            units in 0u64..=u64::MAX,
+            step in 0u32..1000,
+        ) {
+            let total = u64::from(count).saturating_add(extra);
+            let a = inherit(count, total, units).get();
+            prop_assert!((2..=125).contains(&a));
+            let more = count.saturating_add(step);
+            let total2 = total.saturating_add(u64::from(more - count));
+            prop_assert!(inherit(more, total2, units).get() >= a || total2 == u64::MAX);
+        }
+    }
+
     #[test]
     fn keys_in_one_pass_equal_keys_one_by_one() {
         let h = [5u32, 9, 1, 300, 7, 7, 2, 11, 40];
@@ -1318,8 +1569,38 @@ mod tests {
         let mut b = Mind::new();
         a.read(&text);
         b.learn_bulk(&text);
-        assert!(a.to_arenas()[..5] == b.to_arenas()[..5]);
+        // Every arena but the two that bulk learning leaves alone by contract: `see` and the
+        // measures of `state` (its history is the same).
+        assert_eq!(
+            arenas_but(&a, &["see", "state"]),
+            arenas_but(&b, &["see", "state"])
+        );
+        assert_eq!((a.history.clone(), a.sleeps), (b.history.clone(), b.sleeps));
+        assert_eq!(b.see, See::new());
+        // The control: reading did train SEE (the check of `see` is not empty).
+        assert_ne!(a.see, See::new());
         assert_eq!(a.stats().links, a.contexts.link_count());
+        // Also in a small table where records give way (branched contexts included).
+        let text: String = (0..20_000u64)
+            .map(|i| format!("w{} ", (i * 7919) % 2003))
+            .collect();
+        let mut a = Mind::with_memory(1 << 16);
+        let mut b = Mind::with_memory(1 << 16);
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert!(b.evicted() > 0);
+        assert_eq!(
+            arenas_but(&a, &["see", "state"]),
+            arenas_but(&b, &["see", "state"])
+        );
+    }
+
+    /// The arenas of a mind, without those named.
+    fn arenas_but(m: &Mind, skip: &[&str]) -> Vec<(&'static str, Vec<u8>)> {
+        m.to_arenas()
+            .into_iter()
+            .filter(|(n, _)| !skip.contains(n))
+            .collect()
     }
 
     #[test]
@@ -1343,6 +1624,154 @@ mod tests {
             let mut a = Mind::new();
             let (bytes, _) = a.encode(&s);
             prop_assert_eq!(Mind::new().decode(&bytes).unwrap(), s);
+        }
+    }
+
+    /// The events of one coding, for the exact sum below.
+    struct Events(Vec<(u64, u64)>);
+
+    impl Sink for Events {
+        fn wants_low(&self) -> bool {
+            false
+        }
+        fn event(&mut self, _: u64, freq: u64, total: u64) {
+            self.0.push((freq, total));
+        }
+    }
+
+    /// A whole number in base 2^32, lowest limb first (for exact sums of probabilities).
+    fn big_mul(a: &mut Vec<u64>, k: u64) {
+        let mut carry = 0;
+        for x in a.iter_mut() {
+            let v = *x * k + carry;
+            *x = v & 0xffff_ffff;
+            carry = v >> 32;
+        }
+        while carry > 0 {
+            a.push(carry & 0xffff_ffff);
+            carry >>= 32;
+        }
+    }
+
+    fn big_add(a: &mut Vec<u64>, b: &[u64]) {
+        let mut carry = 0;
+        for i in 0..a.len().max(b.len()) {
+            if i == a.len() {
+                a.push(0);
+            }
+            let v = a[i] + b.get(i).copied().unwrap_or(0) + carry;
+            a[i] = v & 0xffff_ffff;
+            carry = v >> 32;
+        }
+        if carry > 0 {
+            a.push(carry);
+        }
+    }
+
+    /// The probability of every way out (a new unit, every known unit) after the history, as
+    /// numerators over 4096^depth: they must sum exactly to 1 (a valid code), each above 0.
+    fn mixer_code_is_complete(m: &Mind) {
+        let chain = m.chain(&m.history);
+        let trie = Trie::build(&m.counts);
+        let mut all = Vec::new();
+        for known in core::iter::once(None).chain((0..m.units.len() as u32).map(Some)) {
+            let mut ev = Events(Vec::new());
+            let io = &mut Io::Put(&mut ev);
+            let got = m
+                .mixer
+                .code(&trie, &m.contexts, &chain, known, io, &mut Vec::new());
+            assert_eq!(got, known);
+            assert!(ev.0.iter().all(|&(f, t)| f > 0 && f < t && t == 4096));
+            all.push(ev.0);
+        }
+        let depth = all.iter().map(Vec::len).max().unwrap_or(0);
+        let mut sum = vec![0u64];
+        for ev in &all {
+            let mut p = vec![1u64];
+            ev.iter().for_each(|&(f, _)| big_mul(&mut p, f));
+            (ev.len()..depth).for_each(|_| big_mul(&mut p, 4096));
+            big_add(&mut sum, &p);
+        }
+        let mut one = vec![1u64];
+        (0..depth).for_each(|_| big_mul(&mut one, 4096));
+        while sum.last() == Some(&0) && sum.len() > 1 {
+            sum.pop();
+        }
+        assert_eq!(sum, one);
+    }
+
+    #[test]
+    fn the_mixer_codes_validly_and_round_trips() {
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let mut a = Mind::new();
+        a.set_mixer(true);
+        let (bytes, r) = a.encode(&text);
+        mixer_code_is_complete(&a);
+        let mut b = Mind::new();
+        b.set_mixer(true);
+        assert_eq!(b.decode(&bytes).unwrap(), text);
+        // The decoder learned exactly as the encoder (the state arena also holds the measures).
+        let (sa, sb) = (a.to_arenas(), b.to_arenas());
+        assert!(sa[..5] == sb[..5] && sa[6..] == sb[6..]);
+        // The real size matches the measured code length; the mixer beats the vote here.
+        let measured = r.cost_q16 >> 16;
+        let real = (bytes.len() as u64 - 16) * 8;
+        assert!(
+            real <= measured + measured / 50 + 64,
+            "{real} vs {measured}"
+        );
+        let mut c = Mind::new();
+        c.set_mixer(true);
+        assert_eq!(r, c.read(&text));
+        assert!(r.cost_q16 < Mind::new().read(&text).cost_q16);
+        // A mind coded with the vote does not decode as a mixer (control).
+        let (plain, _) = Mind::new().encode(&text);
+        let mut d = Mind::new();
+        d.set_mixer(true);
+        assert_ne!(d.decode(&plain).ok(), Some(text));
+    }
+
+    #[test]
+    fn the_mixer_is_saved_and_reads_on_exactly() {
+        let mut a = Mind::new();
+        a.set_mixer(true);
+        a.read(TEXT);
+        let saved: Vec<(String, Vec<u8>)> = a
+            .to_arenas()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect();
+        let mut back = Mind::from_arenas(&saved).unwrap();
+        back.set_mixer(true);
+        assert_eq!(back.to_arenas(), a.to_arenas());
+        assert_eq!(a.clone().read(TEXT), back.read(TEXT));
+        // Frozen measure and prediction use the mixer and learn nothing.
+        let before = a.to_arenas();
+        let f = a.measure_frozen(TEXT);
+        assert_eq!(a.to_arenas(), before);
+        assert!(f.cost_q16 > 0 && f.novel == 0);
+        let p = a.predict("Nel mezzo del ");
+        assert!(!p.is_empty() && p.windows(2).all(|w| w[0].permille >= w[1].permille));
+        assert!(p.iter().map(|c| c.permille).sum::<u32>() <= 1000);
+        // Bulk learning keeps the same table with the mixer on; its trie follows the dictionary.
+        let mut bulk = a.clone();
+        bulk.learn_bulk(TEXT);
+        a.read(TEXT);
+        assert!(a.to_arenas()[..5] == bulk.to_arenas()[..5]);
+        mixer_code_is_complete(&bulk);
+    }
+
+    proptest! {
+        #[test]
+        fn any_text_round_trips_with_the_mixer(s in "\\PC{0,120}", t in "[a-c ]{0,80}") {
+            let text = format!("{t}{s}{t}");
+            let mut a = Mind::new();
+            a.set_mixer(true);
+            let (bytes, _) = a.encode(&text);
+            let mut b = Mind::new();
+            b.set_mixer(true);
+            prop_assert_eq!(b.decode(&bytes).unwrap(), text);
+            mixer_code_is_complete(&a);
         }
     }
 

@@ -3,7 +3,8 @@
 //!
 //! - **Fixed memory.** Allocated once, never grows. A record lives in a bucket of 8 chosen by
 //!   its key (keys in a column of their own: a bucket's keys are one cache line); when the
-//!   bucket is full the weakest record gives way.
+//!   bucket is full the weakest record gives way, with every record below it, and the context
+//!   above forgets it (0.9.8: totals and distinct units stay exact, no orphan is left).
 //! - **Small contexts** are one record: up to 8 links (unit id, score).
 //! - **Large contexts branch 1:8** (decision 1 of 0.9): a full record becomes a *node* with 8
 //!   children, chosen by one octal digit of the unit (digit `L` of a mix of its id at depth
@@ -44,12 +45,17 @@ pub const FILL_HIGH: u64 = 900;
 pub const FILL_LOW: u64 = 750;
 
 /// One record: key; 4 words (leaf: 8 ids; node: 8 child totals); 1 word (leaf: 8 scores;
-/// head node: distinct units | strongest unit << 32); 1 word (length, errors, flags).
+/// head node: distinct units | strongest unit << 32); 1 word (length, errors, flags, and for a
+/// child its parent: the digit it hangs from and the parent's index + 1, 0 if unknown).
 type Rec = [u64; 7];
 
 const PART_MASK: u64 = 7 << 61;
 const NODE: u64 = 1 << 16;
 const HEAD: u64 = 1 << 17;
+/// The bits of word 6 below the parent link: length, errors, flags.
+const OWN: u64 = (1 << 18) - 1;
+const UP_DIGIT: u32 = 18;
+const UP_INDEX: u32 = 24;
 
 /// The count a score gives to the vote (a link to be deleted still counts 1).
 pub fn count(s: Score) -> u64 {
@@ -71,8 +77,9 @@ fn digit(id: u32, level: usize) -> usize {
     ((tag(id) >> (3 * level)) & 7) as usize
 }
 
-/// The mix of a unit whose octal digits are its digits at each depth (see [`digit`]).
-fn tag(id: u32) -> u64 {
+/// The mix of a unit whose octal digits are its digits at each depth (see [`digit`]); the
+/// octal mixer codes a unit along its bits, lowest first ([`Branch`]).
+pub(crate) fn tag(id: u32) -> u64 {
     mix64(u64::from(id) ^ 0xa5a5_5a5a_c3c3_3c3c)
 }
 
@@ -115,6 +122,15 @@ fn errors(r: &Rec) -> u8 {
 fn set_errors(r: &mut Rec, e: u8) {
     r[6] = (r[6] & !0xff00) | (u64::from(e) << 8);
 }
+/// Links a child record to its parent (record index, digit), so that when the child gives
+/// way the parent's totals can forget it (0.9.8).
+fn set_parent(r: &mut Rec, parent: usize, digit: usize) {
+    r[6] = (r[6] & OWN) | ((digit as u64) << UP_DIGIT) | ((parent as u64 + 1) << UP_INDEX);
+}
+fn parent_of(r: &Rec) -> Option<(usize, usize)> {
+    let up = r[6] >> UP_INDEX;
+    (up != 0).then(|| ((up - 1) as usize, ((r[6] >> UP_DIGIT) & 7) as usize))
+}
 fn is_node(r: &Rec) -> bool {
     r[6] & NODE != 0
 }
@@ -147,15 +163,15 @@ fn strength(r: &Rec) -> u64 {
 /// The check of a scar for (context key, unit), shared by the threads.
 pub type ScarCheck<'a> = &'a (dyn Fn(u64, u32) -> bool + Sync);
 
-/// The units excluded from one prediction (exclusion as in PPM), in the order they were
-/// excluded. Every unit id has a mark: the batch (one context) that excluded it; the marks of
-/// an earlier prediction are below `base`, so clearing costs nothing and membership one read.
-/// A batch adds again a unit it already added (the list counts it twice, as the code expects).
+/// The units excluded from one prediction (exclusion as in PPM): a set, each unit once, in
+/// the order they were excluded. Every unit id has a mark: the prediction that excluded it; the
+/// marks of an earlier prediction are below the current one, so clearing costs nothing and
+/// membership one read. (0.9.8: a context that lists a unit twice, possible after records gave
+/// way, no longer adds it twice: the dictionary and the branched contexts subtract each unit once.)
 #[derive(Clone, Debug)]
 pub struct Excluded {
     list: Vec<u32>,
     mark: Vec<u32>,
-    base: u32,
     now: u32,
 }
 
@@ -171,7 +187,6 @@ impl Excluded {
         Excluded {
             list: Vec::new(),
             mark: Vec::new(),
-            base: 1,
             now: 1,
         }
     }
@@ -179,30 +194,20 @@ impl Excluded {
     /// Forgets every excluded unit (a new prediction).
     pub fn clear(&mut self) {
         self.list.clear();
-        self.open();
-        self.base = self.now;
-    }
-
-    /// Opens a new batch (the units of one context).
-    pub(crate) fn open(&mut self) {
         if self.now == u32::MAX {
-            let base = self.base;
-            self.mark
-                .iter_mut()
-                .for_each(|m| *m = u32::from(*m >= base));
-            (self.base, self.now) = (1, 1);
+            self.mark.iter_mut().for_each(|m| *m = 0);
+            self.now = 0;
         }
         self.now += 1;
     }
 
-    /// Adds `id` in the open batch, unless an earlier batch excluded it.
+    /// Adds `id`, unless it is already excluded.
     pub(crate) fn add(&mut self, id: u32) {
         let i = id as usize;
         if i >= self.mark.len() {
             self.mark.resize(i + 1, 0);
         }
-        let m = self.mark[i];
-        if m < self.base || m == self.now {
+        if self.mark[i] != self.now {
             self.mark[i] = self.now;
             self.list.push(id);
         }
@@ -210,10 +215,10 @@ impl Excluded {
 
     /// Whether `id` is excluded.
     pub fn contains(&self, id: u32) -> bool {
-        self.mark.get(id as usize).is_some_and(|&m| m >= self.base)
+        self.mark.get(id as usize) == Some(&self.now)
     }
 
-    /// Units in the list.
+    /// Units excluded (each once).
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -313,8 +318,9 @@ impl Part {
         scar(key, id) && !self.admit(key ^ mix64(u64::from(id) ^ 0x2545_f491_4f6c_dd1d))
     }
 
-    /// A free record for `key`, never one of `pinned` (the path being written).
-    fn take(&mut self, key: u64, pinned: &[usize]) -> Option<usize> {
+    /// A free record for `key`, never one of `pinned` (the path being written); `up` is the
+    /// parent of a child record (index, digit), `None` for a head.
+    fn take(&mut self, key: u64, pinned: &[usize], up: Option<(usize, usize)>) -> Option<usize> {
         let b = self.base(key);
         let i = (b..b + WAYS).find(|&i| self.keys[i] == 0).or_else(|| {
             (b..b + WAYS)
@@ -322,14 +328,71 @@ impl Part {
                 .min_by_key(|&i| (strength(&self.recs[i]), i))
         })?;
         if self.keys[i] != 0 {
-            self.evicted += 1;
-            if !is_node(&self.recs[i]) {
-                self.links -= len(&self.recs[i]) as u64;
-            }
+            self.give_way(i);
         }
         self.recs[i] = [key, 0, 0, 0, 0, 0, 0];
         self.keys[i] = key;
+        if let Some((p, d)) = up {
+            set_parent(&mut self.recs[i], p, d);
+        }
         Some(i)
+    }
+
+    /// The record `i` gives way, with every record below it, and its ancestors forget its
+    /// links: their totals and the distinct units of the head (0.9.8; before, they kept
+    /// counting them, "ghost" totals, until a sleep). The parent link is trusted only if the
+    /// parent is a node whose child at that digit is this very key.
+    fn give_way(&mut self, i: usize) {
+        let (key, up) = (self.recs[i][0], parent_of(&self.recs[i]));
+        let (t, d) = self.drop_tree(i);
+        self.forget(up, key, t, d);
+    }
+
+    /// The ancestors of the record `key` (from its parent `up`) forget `t` of their totals, and
+    /// the head `d` distinct units.
+    fn forget(&mut self, mut up: Option<(usize, usize)>, mut key: u64, t: u64, d: u64) {
+        for _ in 0..=DEPTH {
+            let Some((p, digit)) = up else { break };
+            let Some(&r) = self.recs.get(p) else { break };
+            if self.keys[p] == 0 || !is_node(&r) || child(r[0], digit) != key {
+                break;
+            }
+            add_total(
+                &mut self.recs[p],
+                digit,
+                -(t.min(u64::from(u32::MAX)) as i64),
+            );
+            if is_head(&r) {
+                let distinct = node_distinct(&r).saturating_sub(d);
+                set_node_info(&mut self.recs[p], distinct, node_best(&r));
+                break;
+            }
+            (key, up) = (r[0], parent_of(&r));
+        }
+    }
+
+    /// Clears the record `i` and, if it is a node, every record below it (0.9.8). A subtree
+    /// left behind (an orphan) would be found again when the same key branches anew, with links
+    /// its parent's totals do not count: intervals past the total, the code broken.
+    /// Returns the total and the number of the links cleared.
+    fn drop_tree(&mut self, i: usize) -> (u64, u64) {
+        let r = self.recs[i];
+        self.recs[i] = [0; 7];
+        self.keys[i] = 0;
+        self.evicted += 1;
+        if !is_node(&r) {
+            self.links -= len(&r) as u64;
+            return (leaf_total(&r), len(&r) as u64);
+        }
+        let (mut t, mut d) = (0, 0);
+        for s in 0..8 {
+            if let Some(c) = self.slot(child(r[0], s)) {
+                let (ct, cd) = self.drop_tree(c);
+                t += ct;
+                d += cd;
+            }
+        }
+        (t, d)
     }
 
     /// The strongest unit of a context and its count.
@@ -365,7 +428,7 @@ impl Part {
             if self.scarred(key, id, scar) || !self.admit(key) {
                 return false;
             }
-            let Some(i) = self.take(key, &[]) else {
+            let Some(i) = self.take(key, &[], None) else {
                 return false;
             };
             let r = &mut self.recs[i];
@@ -399,7 +462,7 @@ impl Part {
                         return false;
                     }
                     let pinned: Vec<usize> = path.iter().map(|p| p.0).collect();
-                    let Some(c) = self.take(ck, &pinned) else {
+                    let Some(c) = self.take(ck, &pinned, path.last().copied()) else {
                         return false;
                     };
                     c
@@ -498,10 +561,24 @@ impl Part {
             None
         };
         let distinct_before = if was_head { len(&old) as u64 } else { 0 };
-        // The leaf becomes a node.
-        let mut node = [old[0], 0, 0, 0, 0, 0, old[6] & (HEAD | 0xff00)];
+        // A leaf has no children: a record at a child key is an orphan of an earlier life of this
+        // key (a mind saved by 0.9.7 may hold some until its next sleep).
+        for d in 0..8 {
+            if let Some(c) = self.slot(child(old[0], d)) {
+                self.drop_tree(c);
+            }
+        }
+        // The leaf becomes a node (a head keeps its distinct units and strongest unit).
+        let mut node = [old[0], 0, 0, 0, 0, 0, old[6] & !0xff];
         node[6] |= NODE;
         self.recs[leaf] = node;
+        if was_head {
+            set_node_info(
+                &mut self.recs[leaf],
+                distinct_before,
+                best_before.unwrap_or(id),
+            );
+        }
         self.links -= len(&old) as u64;
         let mut pinned: Vec<usize> = path.iter().map(|p| p.0).collect();
         pinned.push(leaf);
@@ -509,29 +586,29 @@ impl Part {
             let (lid, s) = (id_at(&old, k), score_at(&old, k));
             let d = digit(lid, level);
             let ck = child(old[0], d);
-            let c = match self.slot(ck) {
-                Some(c) => c,
-                None => match self.take(ck, &pinned) {
-                    Some(c) => c,
-                    None => continue,
-                },
+            let placed = match self.slot(ck) {
+                Some(c) => Some(c),
+                None => self.take(ck, &pinned, Some((leaf, d))),
             };
-            let r = &mut self.recs[c];
-            let n = len(r);
-            if n < WAYS {
-                set_id(r, n, lid);
-                set_score(r, n, s);
-                set_len(r, n + 1);
-                self.links += 1;
-                add_total(&mut self.recs[leaf], d, count(s) as i64);
+            match placed {
+                Some(c) if len(&self.recs[c]) < WAYS => {
+                    let r = &mut self.recs[c];
+                    let n = len(r);
+                    set_id(r, n, lid);
+                    set_score(r, n, s);
+                    set_len(r, n + 1);
+                    self.links += 1;
+                    add_total(&mut self.recs[leaf], d, count(s) as i64);
+                }
+                // No room (every way of the bucket on the path): the link is lost, and the
+                // context above forgets it (this node never counted it).
+                _ if was_head => {
+                    let r = self.recs[leaf];
+                    let distinct = node_distinct(&r).saturating_sub(1);
+                    set_node_info(&mut self.recs[leaf], distinct, node_best(&r));
+                }
+                _ => self.forget(parent_of(&self.recs[leaf]), old[0], count(s), 1),
             }
-        }
-        if was_head {
-            set_node_info(
-                &mut self.recs[leaf],
-                distinct_before,
-                best_before.unwrap_or(id),
-            );
         }
         // The totals above did not change; now insert `id` from this node down.
         let _ = &mut path;
@@ -560,7 +637,7 @@ impl Part {
                 Some(c) => c,
                 None => {
                     let pinned: Vec<usize> = path.iter().map(|p| p.0).collect();
-                    let Some(c) = self.take(ck, &pinned) else {
+                    let Some(c) = self.take(ck, &pinned, path.last().copied()) else {
                         return false;
                     };
                     c
@@ -788,9 +865,8 @@ impl Part {
         )
     }
 
-    /// Adds every unit of a gathered context to the excluded ones (one batch).
+    /// Adds every unit of a gathered context to the excluded ones.
     fn exclude(&self, v: &View, ex: &mut Excluded) {
-        ex.open();
         if v.visit {
             for &(lid, _) in &v.links {
                 ex.add(lid);
@@ -838,7 +914,14 @@ impl Part {
             for s in 0..8 {
                 let ck = child(r[0], s);
                 let (ct, cd, cb) = match self.slot(ck) {
-                    Some(c) => self.sleep_tree(c, head_key, threshold, touched, mark, out),
+                    Some(c) => {
+                        let x = self.sleep_tree(c, head_key, threshold, touched, mark, out);
+                        if self.keys[c] != 0 {
+                            // The parent link, also for a mind saved before 0.9.8.
+                            set_parent(&mut self.recs[c], i, s);
+                        }
+                        x
+                    }
                     None => (0, 0, None),
                 };
                 set_id(&mut node, s, ct.min(u64::from(u32::MAX)) as u32);
@@ -1241,6 +1324,124 @@ impl Table {
     }
 }
 
+/// One context walked down along the bits of a unit's tag, lowest first (the octal mixer,
+/// 0.9.8): the context's units that share the bits read so far. A branched context is walked
+/// by its nodes (the 8 child totals give the counts of every prefix inside a digit), a leaf by
+/// its units. Gathered by [`Table::branch`], read by [`Table::split`], moved by
+/// [`Table::advance`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Branch {
+    part: usize,
+    rec: usize,
+    level: usize,
+    node: bool,
+    n: usize,
+    units: [(u64, u64); WAYS],
+    total: u64,
+    distinct: u64,
+}
+
+impl Branch {
+    /// The total count and the distinct units of the whole context (as gathered).
+    pub fn summary(&self) -> (u64, u64) {
+        (self.total, self.distinct)
+    }
+}
+
+impl Table {
+    /// The context `key` at the root of its walk (None: no context).
+    pub fn branch(&self, key: u64) -> Option<Branch> {
+        let (p, k) = self.part(key);
+        let head = p.slot(k)?;
+        let r = &p.recs[head];
+        let mut b = Branch {
+            part: part_of(k),
+            ..Branch::default()
+        };
+        if is_node(r) {
+            b.node = true;
+            b.rec = head;
+            b.total = (0..8).map(|s| total_at(r, s)).sum();
+            b.distinct = node_distinct(r);
+        } else {
+            Self::load_leaf(&mut b, r);
+            b.total = b.units[..b.n].iter().map(|u| u.1).sum();
+            b.distinct = b.n as u64;
+        }
+        Some(b)
+    }
+
+    fn load_leaf(b: &mut Branch, r: &Rec) {
+        b.node = false;
+        b.n = len(r);
+        for k in 0..b.n {
+            b.units[k] = (tag(id_at(r, k)), count(score_at(r, k)));
+        }
+    }
+
+    /// The counts of the units under the current prefix (`prefix`: the tag bits `0 … j-1`)
+    /// whose bit `j` is 0 and 1, and whether exactly one unit is left (a leaf only).
+    pub fn split(&self, b: &Branch, j: usize, prefix: u64) -> (u64, u64, bool) {
+        let (mut n0, mut n1) = (0u64, 0u64);
+        if b.node {
+            let r = &self.parts[b.part].recs[b.rec];
+            let bit = j - 3 * b.level;
+            let low = (1usize << bit) - 1;
+            let want = (prefix >> (3 * b.level)) as usize & low;
+            for d in (0..8).filter(|d| d & low == want) {
+                if (d >> bit) & 1 == 0 {
+                    n0 += total_at(r, d);
+                } else {
+                    n1 += total_at(r, d);
+                }
+            }
+            return (n0, n1, false);
+        }
+        for &(t, c) in &b.units[..b.n] {
+            if (t >> j) & 1 == 0 {
+                n0 += c;
+            } else {
+                n1 += c;
+            }
+        }
+        (n0, n1, b.n == 1)
+    }
+
+    /// Moves the walk past bit `j` (`prefix`: the tag bits `0 … j`); false when no unit is left.
+    pub fn advance(&self, b: &mut Branch, j: usize, prefix: u64) -> bool {
+        if !b.node {
+            let y = (prefix >> j) & 1;
+            let mut m = 0;
+            for k in 0..b.n {
+                if (b.units[k].0 >> j) & 1 == y {
+                    b.units[m] = b.units[k];
+                    m += 1;
+                }
+            }
+            b.n = m;
+            return m > 0;
+        }
+        if j != 3 * b.level + 2 {
+            return true;
+        }
+        let p = &self.parts[b.part];
+        let d = ((prefix >> (3 * b.level)) & 7) as usize;
+        let Some(c) = p.slot(child(p.recs[b.rec][0], d)) else {
+            b.n = 0;
+            b.node = false;
+            return false;
+        };
+        let r = &p.recs[c];
+        if is_node(r) {
+            b.rec = c;
+            b.level += 1;
+        } else {
+            Self::load_leaf(b, r);
+        }
+        b.node || b.n > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,10 +1454,9 @@ mod tests {
         t.observe(key, id, NO);
     }
 
-    /// The excluded units `ids`, as one batch.
+    /// The excluded units `ids`.
     fn excluded(ids: &[u32]) -> Excluded {
         let mut ex = Excluded::new();
-        ex.open();
         ids.iter().for_each(|&id| ex.add(id));
         ex
     }
@@ -1549,24 +1749,255 @@ mod tests {
     }
 
     #[test]
-    fn excluded_marks_batches_and_survives_the_last_stamp() {
+    fn excluded_is_a_set_and_survives_the_last_stamp() {
         let mut ex = Excluded::new();
         ex.clear();
-        ex.open();
         [5u32, 9, 5].iter().for_each(|&i| ex.add(i));
-        // A batch counts a unit it already added again; a later batch does not.
-        assert_eq!(ex.len(), 3);
-        ex.open();
+        // Each unit once (0.9.7 kept the second 5 of one context).
+        assert_eq!(ex.len(), 2);
         [5u32, 7].iter().for_each(|&i| ex.add(i));
-        assert_eq!(ex.iter().copied().collect::<Vec<_>>(), [5, 9, 5, 7]);
+        assert_eq!(ex.iter().copied().collect::<Vec<_>>(), [5, 9, 7]);
         assert!(ex.contains(7) && !ex.contains(6) && !ex.contains(1 << 30));
+        // The last stamp: clearing wraps around and forgets every mark.
         ex.now = u32::MAX;
-        ex.base = u32::MAX;
         ex.mark[9] = u32::MAX;
-        ex.open();
         assert!(ex.contains(9) && !ex.contains(5));
         ex.clear();
-        assert!(ex.is_empty() && !ex.contains(9));
+        assert!(ex.is_empty() && !ex.contains(9) && !ex.contains(5));
+        ex.add(5);
+        assert!(ex.contains(5) && !ex.contains(9) && ex.len() == 1);
+    }
+
+    /// Units whose tags share their first `digits` octal digits with unit 0's (deep splits).
+    fn deep_ids(digits: usize, n: usize) -> Vec<u32> {
+        let mask = (1u64 << (3 * digits)) - 1;
+        let want = tag(0) & mask;
+        (0u32..)
+            .filter(|&i| tag(i) & mask == want)
+            .take(n)
+            .collect()
+    }
+
+    /// The coding of context `key` with the excluded units `ids` is valid: every unit the
+    /// encoder can locate has an interval inside the total, and the decoder seeking any point
+    /// of that interval finds the same unit and interval (so decode(encode(x)) == x).
+    /// Returns the waste: the part of the total no unit can be coded in (ghost mass), and the
+    /// distinct units counted but not coded.
+    fn coding_is_valid(t: &Table, key: u64, ids: &[u32]) -> Result<(u64, u64), String> {
+        let (ex, mut v) = (excluded(ids), View::default());
+        let Some((tot, d)) = t.view(key, &ex, &mut v) else {
+            return Ok((0, 0));
+        };
+        let mut units: Vec<u32> = t.all_links(key).into_iter().map(|x| x.0).collect();
+        units.sort_unstable();
+        units.dedup();
+        let mut coded = Vec::new();
+        for &u in units.iter().filter(|u| !ex.contains(**u)) {
+            let Some((low, c)) = t.locate(&v, u, &ex) else {
+                continue; // The encoder escapes: valid.
+            };
+            if c == 0 || low + c > tot {
+                return Err(format!(
+                    "unit {u}: [{low}, {}) outside total {tot}",
+                    low + c
+                ));
+            }
+            for x in [low, low + c / 2, low + c - 1] {
+                if t.seek(&v, x, &ex) != Some((u, low, c)) {
+                    return Err(format!(
+                        "unit {u} [{low}, {}): seek({x}) = {:?}",
+                        low + c,
+                        t.seek(&v, x, &ex)
+                    ));
+                }
+            }
+            coded.push((low, c));
+        }
+        coded.sort_unstable();
+        if coded.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err(format!("overlapping intervals {coded:?}"));
+        }
+        if d == 0 && tot > 0 {
+            return Err(format!("total {tot} without units"));
+        }
+        let waste = tot - coded.iter().map(|x| x.1).sum::<u64>();
+        Ok((waste, d - (coded.len() as u64).min(d)))
+    }
+
+    /// [`coding_is_valid`], and no ghost (0.9.8): the total and the distinct units are exactly
+    /// those of the links.
+    fn coding_is_exact(t: &Table, key: u64, ids: &[u32]) -> Result<(), String> {
+        match coding_is_valid(t, key, ids)? {
+            (0, 0) => Ok(()),
+            (w, d) => Err(format!("ghost: {w} of the total, {d} distinct units")),
+        }
+    }
+
+    #[test]
+    fn an_evicted_branched_context_leaves_no_orphans() {
+        let mut t = Table::with_bytes(1 << 12);
+        let a = 1u64 << 6;
+        seen_twice(&mut t, a, 100);
+        for id in 101..112u32 {
+            t.observe(a, id, NO);
+        }
+        let ka = normal(a);
+        let p = &t.parts[0];
+        assert!(is_node(&p.recs[p.slot(ka).unwrap()]));
+        // Strong contexts in the same bucket push the branched one out.
+        let mut k = 2u64;
+        while t.contains(a) {
+            for _ in 0..40 {
+                t.observe(k << 6, 7, NO);
+            }
+            k += 1;
+        }
+        // Nothing of it is left behind (0.9.7 left its children: 6 orphans here).
+        assert!((0..8).all(|d| t.parts[0].slot(child(ka, d)).is_none()));
+        // The context comes back and branches again: its intervals tile its total.
+        for id in [100u32, 101, 102, 103, 200, 201, 202, 203, 204, 205] {
+            t.observe(a, id, NO);
+        }
+        let p = &t.parts[0];
+        assert!(is_node(&p.recs[p.slot(ka).unwrap()]));
+        assert_eq!(coding_is_exact(&t, a, &[]), Ok(()));
+        assert_eq!(coding_is_exact(&t, a, &[100, 201]), Ok(()));
+        assert!(consistent(&t, &[a]));
+    }
+
+    /// Ghost totals (0.9.7: a record below a branched context gave way and its ancestors kept
+    /// counting it until a sleep rebuilt the totals; at the dev bench 40 681 of 111 564 branched
+    /// contexts had some). A long collision-heavy run: after every observation the coding is
+    /// valid and every total is exact.
+    #[test]
+    fn records_that_give_way_leave_no_ghost_totals() {
+        let mut t = Table::with_bytes(1 << 13);
+        let mut ids = deep_ids(4, 32);
+        ids.extend(0..32u32);
+        let keys: Vec<u64> = (0..12u64).map(|k| (k + 1) << 6).collect();
+        for n in 0..3000u64 {
+            let r = mix64(n);
+            let k = (r % 12) as usize;
+            let id = if k >= 6 {
+                ids[k]
+            } else {
+                ids[(r >> 8) as usize % ids.len()]
+            };
+            t.observe(keys[k], id, NO);
+            for &key in &keys[..6] {
+                assert_eq!(coding_is_exact(&t, key, &[]), Ok(()), "step {n}");
+                assert_eq!(coding_is_exact(&t, key, &ids[..3]), Ok(()), "step {n}");
+            }
+        }
+        // The control: records did give way, branched contexts among them.
+        assert!(t.evicted() > 100, "{}", t.evicted());
+    }
+
+    /// Halving at 254: a unit that keeps coming halves the scores of its leaf; the totals above
+    /// follow (a negative change), in a leaf context and in a branched one, deep or not.
+    #[test]
+    fn halving_at_254_keeps_totals_exact() {
+        let mut t = Table::with_bytes(1 << 16);
+        let deep = deep_ids(3, 20);
+        let (leafy, branched) = (8u64, 16u64);
+        seen_twice(&mut t, leafy, 1);
+        seen_twice(&mut t, branched, deep[0]);
+        for (n, &id) in deep.iter().enumerate() {
+            t.observe(leafy, (n % 6) as u32 + 1, NO);
+            t.observe(branched, id, NO);
+        }
+        let mut halvings = 0;
+        for n in 0..1200u32 {
+            for (key, id) in [(leafy, 1 + n % 2), (branched, deep[(n % 2) as usize])] {
+                let before = t.all_links(key).iter().map(|x| x.1).max().unwrap_or(0);
+                t.observe(key, id, NO);
+                let after = t.all_links(key).iter().map(|x| x.1).max().unwrap_or(0);
+                halvings += u32::from(after < before);
+                assert!(t
+                    .records()
+                    .all(|(_, sc)| sc.iter().all(|s| (1..=254).contains(&s.get()))));
+                for ex in [&[][..], &[1u32, deep[1]][..]] {
+                    assert_eq!(coding_is_exact(&t, key, ex), Ok(()), "step {n}");
+                }
+            }
+        }
+        // The control: scores did reach 254 and halve, in both contexts.
+        assert!(halvings >= 4, "{halvings}");
+        assert!(consistent(&t, &[leafy, branched]));
+    }
+
+    /// Totals near the limit of a node's slots (u32): they saturate, never wrap, and the coding
+    /// stays valid (the slack is wasted, never overlapped).
+    #[test]
+    fn totals_near_u32_saturate_and_stay_valid() {
+        let mut t = Table::with_bytes(1 << 20);
+        let key = 40u64;
+        seen_twice(&mut t, key, 0);
+        for id in 1..40u32 {
+            t.observe(key, id, NO);
+        }
+        let k = normal(key);
+        let p = &mut t.parts[part_of(k)];
+        let head = p.slot(k).unwrap();
+        assert!(is_node(&p.recs[head]));
+        for d in 0..8 {
+            if total_at(&p.recs[head], d) > 0 {
+                set_id(&mut p.recs[head], d, u32::MAX - 2);
+            }
+        }
+        // The slots saturate at both ends.
+        let mut r: Rec = [1, 0, 0, 0, 0, 0, NODE];
+        set_id(&mut r, 0, u32::MAX - 2);
+        add_total(&mut r, 0, i64::from(u32::MAX));
+        add_total(&mut r, 1, -(1 << 40));
+        assert_eq!((total_at(&r, 0), total_at(&r, 1)), (u64::from(u32::MAX), 0));
+        for n in 0..300u32 {
+            t.observe(key, n % 50, NO);
+            let (tot, _) = totals(&t, key, &[]).unwrap();
+            assert!(tot <= 8 * u64::from(u32::MAX));
+            for ex in [&[][..], &[3u32, 4, 5][..]] {
+                coding_is_valid(&t, key, ex).unwrap();
+            }
+        }
+        // A sleep rebuilds the exact totals.
+        t.sleep(&mut |_, _| {}, &mut crate::mind::Sleep::default());
+        assert_eq!(coding_is_exact(&t, key, &[]), Ok(()));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        /// Collisions everywhere: a table of 64 to 256 records per partition, every context in
+        /// partition 0 and its heads in one bucket, units that split deep (5 digits shared),
+        /// overwrites and reinsertion. Contexts 0 to 5 read bursts of units (they branch, give
+        /// way, come back and branch again); contexts 6 to 15 follow one unit, often (strong
+        /// leaves that push trees out). After EVERY observation, the coding of every context is
+        /// valid, with and without exclusions. (0.9.7 failed it: orphans of a tree that gave way,
+        /// and a unit excluded twice.)
+        #[test]
+        fn coding_stays_valid_under_collisions(
+            obs in proptest::collection::vec((0u64..16, 0usize..48, 0usize..12), 1..120),
+            ex in proptest::collection::vec(0usize..48, 0..12),
+            size in 12u32..15,
+        ) {
+            let mut t = Table::with_bytes(1 << size);
+            let mut ids = deep_ids(5, 24);
+            ids.extend(0..24u32);
+            let keys: Vec<u64> = (0..16u64).map(|k| (k + 1) << 6).collect();
+            let ex: Vec<u32> = ex.iter().map(|&i| ids[i]).collect();
+            for &(k, i, n) in &obs {
+                for j in 0..=n {
+                    let id = if k >= 6 { ids[k as usize] } else { ids[(i + j) % ids.len()] };
+                    t.observe(keys[k as usize], id, NO);
+                    for &key in &keys[..6] {
+                        for e in [&[][..], &ex[..ex.len() / 2], &ex[..]] {
+                            if let Err(m) = coding_is_exact(&t, key, e) {
+                                prop_assert!(false, "context {key}: {m}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     proptest! {
@@ -1584,6 +2015,7 @@ mod tests {
             }
             let mut sorted = ex.clone();
             sorted.sort_unstable();
+            sorted.dedup();
             let ex = excluded(&ex);
             let mut v = View::default();
             for k in 0..6 {
@@ -1614,7 +2046,46 @@ mod tests {
                 let mut a: Vec<u32> = a.iter().copied().collect();
                 a.sort_unstable();
                 b.sort_unstable();
+                b.dedup();
                 prop_assert_eq!(a, b);
+            }
+        }
+
+        /// Walking a context bit by bit gives, at every bit, the counts of the reference: every
+        /// unit of the context with the bits read so far, split by the next bit.
+        #[test]
+        fn branch_equals_the_reference(
+            obs in proptest::collection::vec((0u64..4, 0u32..3000), 0..3000),
+            probe in 0u32..3000,
+        ) {
+            // Room enough that no record gives way (then the totals of a node can count links
+            // lost with a child, and the reference below would not see them).
+            let mut t = Table::with_bytes(1 << 23);
+            for &(k, id) in &obs {
+                t.observe(mix64(k), id, NO);
+            }
+            prop_assert_eq!(t.evicted(), 0);
+            for k in 0..4 {
+                let key = mix64(k);
+                let Some(mut b) = t.branch(key) else { continue };
+                let links = t.all_links(key);
+                prop_assert_eq!(b.summary(), (links.iter().map(|l| l.1).sum(), links.len() as u64));
+                let target = tag(probe);
+                let mut alive = true;
+                for j in 0..64 {
+                    let prefix = target & ((1u64 << j) - 1);
+                    let want = crate::oracle::prefix_split(&links, j, prefix);
+                    if !alive {
+                        prop_assert_eq!(want, (0, 0));
+                        break;
+                    }
+                    let (n0, n1, single) = t.split(&b, j, prefix);
+                    prop_assert_eq!((n0, n1), want);
+                    if single {
+                        prop_assert_eq!(links.iter().filter(|l| tag(l.0) & ((1u64 << j) - 1) == prefix).count(), 1);
+                    }
+                    alive = t.advance(&mut b, j, target & ((2u64 << j).wrapping_sub(1)));
+                }
             }
         }
 

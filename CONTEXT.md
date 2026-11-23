@@ -22,7 +22,9 @@ by the same `record` module.
   source of truth; its technical part is copied in `docs/design/structure-v8.md`
   (with the parliament in `docs/design/parliament.md`), extended by council 24 in
   `docs/design/constitution.md` (three layers, scores, protection, self-test) and
-  `docs/design/grammar.md` (8 recursive rules, planes, Logos rules). The start document
+  `docs/design/grammar.md` (8 recursive rules, planes, Logos rules), and by
+  `docs/design/addresses-and-planes.md` (plane `n` at recursion `n − 1`, addresses from learned
+  features, the mixer as the gate; Decided 2026-11-23, not yet implemented). The start document
   of this repository, historical, is `docs/history/monade_v0.8.md`.
   Anything not confirmed there is labelled **Proposed**.
 - Wording: where a conventional technical term exists, use it (e.g. **seed**).
@@ -76,7 +78,7 @@ crates/
     src/atom.rs       v8: the atom (synapse), Tensor8, input gates, character classes
     src/vector.rs     v8: the word readings (void, 8 atoms, vector), Address (24 bits,
                       8 octal digits), reserved zone, Logos, Link
-    src/score.rs      v8: the score byte (255 foundational … 0 deleted)
+    src/score.rs      v8: the score byte (255 reserved, unused … 0 deleted)
     src/scars.rs      v8: Bloom filter of deletions, two generations
     src/mix.rs        fixed hasher for the tables, log2 in Q16
     src/coder.rs      range coder (encode/decode proves the code length), Fenwick tree
@@ -86,9 +88,12 @@ crates/
     src/spelling.rs   spelling of units never seen; the sinks of the coding events
     src/see.rs        SEE: the escape learned per class of context (order, distinct units,
                       total); 576 cells, saved in the arena `see` (0.9.7)
+    src/signature.rs  0.9.8: word signatures (plane 3, one 512-bit block), random indexing
     src/mind.rs       v8: the reading cycle (units, contexts, vote with escape and
                       exclusion, surprise, score, inheritance, sleep, prediction), the
-                      coder of a text, the arenas (`Mind::ARENAS`, 7 names)
+                      coder of a text, the arenas (`Mind::ARENAS`, 8 names)
+    src/mixer.rs      the octal mixer (0.9.8, T4): every order predicts each bit of the unit's
+                      tag; logistic mixing, adaptive maps, integers; arena `mixer`
     src/oracle.rs     slow references + state_hash() (tests / feature `oracle`)
   monade-run/         CLI, the only writer of point 0 and specs
     src/main.rs       the commands; self-test ring 1 (the checks before `learn`, `bench`)
@@ -97,18 +102,21 @@ crates/
     src/runs.rs       run folders: runs/YYYYMMDD-HHMMSS/{run.json, results.jsonl}
     src/store.rs      foundations on disk (origin.txt, specs.txt)
     src/mindstore.rs  the mind on disk: mind/current.txt names gen-NNNNNN/ with
-                      <arena>.arena + manifest.txt (BLAKE3 per page); atomic save
-    src/bench.rs      `bench`: splits by work; trained, frozen, cold (coded and decoded),
-                      plain PPM vs compressors, on held-out text with a fingerprint
+                      <arena>.arena + manifest.txt (BLAKE3 per page); atomic save, the
+                      previous generation kept; a lost checkpoint is a hard error
+    src/bench.rs      `bench`: splits by work; frozen-global, prequential, cold (coded and
+                      decoded), plain PPM vs compressors (cold and conditional), on
+                      held-out text with a fingerprint
     src/learn.rs      `learn`: the saved mind reads the training works (resumable)
     src/ppm.rs        the plain PPM baseline of `bench` (council 21)
+    src/words.rs      `words`: word signatures from a corpus, nearest words, T6
     src/talk.rs       the text of a prediction: probabilities, continuation, copy indicator
     src/specchio.rs   Specchio, the interface: one page on 127.0.0.1 (Mind, Read, Predict,
                       Bench, Checks, Foundations); commands only as POST + X-Monade: 1
   xtask/              `cargo all`: every check
 tools/                Python tools with uv (outside the mind): doctor, dataset cards, crawler
 fuzz/                 cargo-fuzz target for the log readers (Linux, nightly)
-docs/design           structure v8, constitution, grammar, parliament
+docs/design           structure v8, constitution, grammar, addresses and planes, parliament
 docs/spec             bit formats (bits-v1.md)
 docs/history          documents kept as written (monade_v0.8.md)
 prereg/               pre-registered experiments (v0.8-cycle.md, v0.9.7.md)
@@ -214,6 +222,12 @@ Where 1.97.0 cannot be downloaded: `$env:RUSTUP_TOOLCHAIN = "stable"`.
 
 ## Sessions
 
+- 2026-11-23 — 0.9.8 (v0.098): external review and council 26. Frozen-global measure and
+  conditional baselines (F-01, F-07, F-09); lost checkpoints are hard errors (F-03); eviction
+  takes subtrees, exact totals, exclusion as a set (F-04, F-05: a real decoding bug fixed);
+  bulk = read except SEE (F-02, documented); octal mixer in the core (T4, default in bench);
+  word signatures of plane 3 (T6: 25× random within languages; translations 0, expected);
+  docs/design/addresses-and-planes.md. Five parallel workstreams in git worktrees.
 - 2026-11-23 — 0.9.7 (v0.097): council 24 (constitution, grammar of 8 recursive rules, Logos
   rules, plan in `prereg/v0.9.7.md`). Reference run fixed on the author's PC. Exclusion up to 256
   units, SEE, information inheritance, self-test ring 1. Cold monade beats plain PPM. Sleep

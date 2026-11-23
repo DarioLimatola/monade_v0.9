@@ -1,5 +1,117 @@
 # Changelog
 
+## 0.9.8 — 2026-11-23 (v0.098: honest measures, consistent core, octal mixer, word signatures)
+
+External code review (findings F-01 … F-16) and council 26. Summary on the developer subset
+(fingerprint `a7fc95ed9e1e7ced`, 20 MB training, bits per character):
+
+| | 0.9.7 | 0.9.8, vote | 0.9.8, mixer (default in bench) |
+|---|---|---|---|
+| frozen-global (new, honest: one untouched trained mind) | — (old "frozen" 2.052) | 2.264 | **2.107** |
+| prequential (was "monade") | 1.787 | 1.784 | **1.639** |
+| cold (decoded identical) | 1.910 | 1.910 | **1.778** |
+| PPMd cold / PPMd conditional (same training) | 1.748 / — | 1.748 / 1.719 | 1.748 / 1.719 |
+
+With the mixer the mind, trained, beats PPMd given the same training text (1.639 vs 1.719);
+cold it is near PPMd (1.778 vs 1.748). Minds saved by 0.9.7 are refused (new arena `mixer`,
+new bits in `contexts`): rename the folder and learn again.
+
+
+- **Lost checkpoints are hard errors (F-03):** a `current.txt` that is malformed or names a
+  missing generation, a generation without its manifest, an arena missing, of the wrong size or
+  with a bad page: "checkpoint lost or corrupt", with how to go back to the previous generation
+  (PowerShell `Set-Content` on `current.txt`); never a new mind. Only nothing saved gives a new
+  mind; a mind of 0.9.0-alpha still loads. A save writes `gen-NNNNNN.tmp`, renames it, then
+  switches `current.txt`; the previous generation is kept, and a save over a lost checkpoint is
+  refused. Failure-injection tests for every case and for saves interrupted at each step.
+- **Docs brought to 0.9.7 (F-13):** `bits-v1.md` and `score.rs` describe the deployed sleep (no
+  score lowered; pruning only above 90 % down to 75 %; 2C; scars) and 255 as reserved and unused
+  (format unchanged); `Score::decay` removed (unused); `mind.rs` module doc; `monade-run` usage
+  (self-test, `--save`, `sleep`, `specchio` options).
+- **Design:** `docs/design/addresses-and-planes.md` (Decided 2026-11-23, not yet implemented):
+  plane `n` at recursion `n − 1`, addresses from learned features, the mixer as the gate, tests
+  T6 and R17.
+- **bench, frozen-global (F-01):** the row `monade fro.` measured each held-out work after the
+  mind had read the earlier ones; now `monade frozen-global` measures every held-out work with
+  the same trained mind, untouched, before any is read (dev bench: 2.052 → 2.269). `monade` is
+  renamed `monade prequential` (unchanged); the report states the history policy at work
+  boundaries (frozen-global: each work from the trained mind; prequential: history goes on).
+- **bench, conditional baselines (F-07):** `PPMd conditional` (7-Zip, order 32, memory = the
+  table, at most 4095 MB, from standard input) and `xz conditional` (training ≤ 64 MiB):
+  (training + held-out) − training, on the training works the mind learned (`--limit` kept).
+- **bench, text policy (F-09):** invalid UTF-8 is replaced by U+FFFD and counted; the counts
+  are printed (training, held-out); the joined held-out text is documented.
+- **bench, memory line:** table of the trained mind, cold minds, peak RSS (Linux `VmHWM`;
+  "not measured" elsewhere).
+- **Word signatures, plane 3 at recursion 2 (T6)** (`signature.rs`, `monade-run words`): every
+  unit of the dictionary (the K most frequent, default 65,536) gets a learned 512-bit signature
+  by random indexing: the GEN index vectors (name `unit.` + unit) of the neighbours within ±4
+  units, turned by their relative position, are added to 512 `i16` counters (halved every
+  16,384 adds, never saturated); the signature is their sign. Integers only; oracle and property
+  tests. `words` prints the 8 nearest words (Hamming), measures T6 against `prereg/t6-pairs.txt`
+  and saves the signatures as text. On `ref-0.9.6` (80 training works, 28 MB): 16 s, 187 MB.
+  **T6 (a) passed**: within-language precision@8 27,777 ppm against a random baseline of 1,102
+  (25.1×; hit@8 68 of 306 queries; en 20.7×, it 23.3×, de 67.8×). **(b) translations, the
+  expected-negative control: 0 of 66** (monolingual signatures with independent index vectors do
+  not align across languages). Explored: window 1/2/8, bag of neighbours, all units / words only,
+  K 8,192, centering — none better than the pre-registered setting (`prereg/v0.9.8.md`).
+- **Octal mixer (test T4, `mixer.rs`):** instead of escaping from the longest context to the
+  shorter ones, every order 0–8 predicts together. A known unit is coded along the bits of its
+  tag (the octal digits that branch the context trees), 3 binary decisions per digit; sides with
+  no known unit cost nothing; coding stops when the bits identify one known unit (order 0 is a
+  binary trie of the dictionary, derived, not saved). Per decision each order gives its counts
+  through an adaptive map and a direct estimate; two logistic mixers (top order × decision,
+  top order × total) averaged, then an adaptive map. A new unit: one known/new flag mixed the
+  same way, then the spelling. Integers only (12-bit probabilities, Q16 weights, stretch and
+  squash tables); every probability stays in 1–4095 of 4096 (a test sums the probability of
+  every way out exactly to 1). `Mind::set_mixer(bool)` (not saved; the vote stays the core's
+  default, so the golden checks do not change); `bench --mixer on|off`, default **on**. Learned
+  state in a new arena `mixer` (337,080 bytes); minds saved without it are refused.
+  Bulk learning does not teach the mixer (measured: reading the last 4096 / 32768 units of every
+  work one by one gained ≤ 0.007 frozen, 0.001 trained, for much slower training).
+  Hook for later planes: `PLANES` more inputs of the same decisions (grammar rule 7).
+- `mix::log2_q16` reads arguments up to 4096 from a table (same values; the mixer's events).
+- Measured (dev subset, `--memory 1 --held 2 --limit 20`, fingerprint `a7fc95ed9e1e7ced`),
+  mixer off → on: trained 1.787 → **1.638**, frozen 2.052 → 2.058, cold 1.910 → **1.778**
+  (decoded identical); held-out measure 8.6 / 8.3 s → 7.7 / 7.6 s; cold phase 9.9 s both
+  (bounded by the plain-PPM thread); cold encode alone, CPU time: +34 %.
+External code review, core state consistency (monade-core: `table.rs`, `mind.rs`, `see.rs`):
+
+- **Orphans (F-04, invalid coding).** When a branched context (or a node below one) gave way for
+  room, its children stayed; when the same key branched again they were found again, with links
+  the new totals did not count: intervals past the total, overlapping ones, duplicate units. A
+  collision-heavy property test (64 records per partition, deep splits, after every observation)
+  found broken intervals. Now a record gives way with its whole subtree; a leaf that branches
+  clears any stale record at its child keys (a mind saved by 0.9.7 may hold some until a sleep).
+- **Ghost totals (F-04).** A child that gave way stayed counted in its ancestors' totals and in
+  the head's distinct units until a sleep: valid, but wasted probability (dev bench: 40 681 of
+  111 564 branched contexts, 1.4% of their totals; with a 64 MB table 44 163 of 44 281, 41%).
+  Each child now keeps a link to its parent (index and digit, in free bits of the flags word;
+  checked by key before use; set again by every sleep), and its ancestors forget its total and
+  links when it gives way. Totals are exact after every observation (property-tested).
+- **Exclusion is a set (F-05).** A unit listed twice by one context was excluded twice: the
+  dictionary subtracted its count twice and a branched context its total twice (an interval
+  could cross into the next unit's). Each unit is now excluded once, everywhere.
+- **Bulk learning and SEE (F-02), a documented regime.** `learn_bulk` gives exactly the mind of
+  `read` except two arenas: `see` (SEE does not learn in bulk) and the measures of `state`; the
+  test now compares every other arena. Measured: SEE trained on the training text made the
+  held-out text cost more — exactly by `read` (trained 1.791, frozen 2.058) or replayed in bulk
+  without exclusion (1.791, 2.054) — than SEE left untrained (1.785, 2.049).
+- **Limits (F-16).** SEE: saved cells above the halving limit are refused, the escape product
+  saturates (at most 2⁴⁰), `d = 0` cannot underflow. Inheritance in 128 bits (no overflow at any
+  count). Property tests: SEE cells and escapes, inheritance bounded and monotone, node totals
+  saturating at `u32`, halving at 254 with exact totals, coder totals up to 2⁴⁸, every event of
+  a tiny mind under pressure valid with decode(encode(x)) == x.
+
+Dev bench (fingerprint `a7fc95ed9e1e7ced`; bits per character):
+
+| | 0.9.7 | 0.9.8 (this part) |
+|---|---|---|
+| monade after training | 1.787 (1.7878) | **1.784** (1.7849) |
+| monade frozen | 2.052 (2.0523) | **2.049** (2.0492) |
+| monade cold | 1.910 (1.9103) | 1.910 (1.9101) |
+| with a 64 MB table: trained / frozen | 2.070 / 2.334 | **1.958 / 2.223** |
+
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint

@@ -1,8 +1,10 @@
 //! `monade-run`: the command line of the Monade.
 //!
 //! The only writer of point 0 and of the specifications; it also verifies the
-//! Monade (`check`), and runs the mind (`read`, `predict`, `sleep`, `stats`, `bench`). Errors are values: every
-//! command returns its text or an error, and `main` prints it.
+//! Monade (`check`), runs the mind (`read`, `predict`, `sleep`, `stats`, `learn`, `bench`) and
+//! serves its interface (`specchio`). Before `learn` and `bench` the checks run as a self-test
+//! (ring 1): if one fails, nothing runs. Errors are values: every command returns its text or an
+//! error, and `main` prints it.
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +17,7 @@ mod runs;
 mod specchio;
 mod store;
 mod talk;
+mod words;
 
 use monade_core::origin::{Draft, State};
 use monade_core::specs::Specs;
@@ -35,10 +38,13 @@ USAGE
   monade-run sleep   [--mind M]
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
-  monade-run specchio [--port P] [--open no]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB]
-  monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB]
+  monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
+  monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
+  monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
+                     [--keep all|nospace|words] [--center yes|no] [--near WORDS]
+                     [--gold FILE] [--out FILE]
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -51,9 +57,13 @@ USAGE
            learns; prints bits per character and saves the mind
   predict  the 8 best candidates for what follows TEXT; with --length N, the
            continuation of N units (the mind does not learn)
-  sleep    every learned score -1; links reaching 0 are deleted and leave a scar
+  sleep    tidies the mind: no score is lowered; unreliable contexts are removed; only
+           when a partition of the table is more than 90% full, the weakest links are
+           deleted (from the lowest score up) until it is at most 75% full; each
+           deleted link leaves a scar and comes back only at its second sighting
   stats    what is in the mind
-  learn    the mind reads the training works of corpus C (never validation or test),
+  learn    first the self-test (the checks of `check`; if one fails, nothing runs);
+           then the mind reads the training works of corpus C (never validation or test),
            saving as it goes; resumable (the works read are saved with the mind);
            the table of contexts has GB gigabytes (default 6, fixed): when full the weakest
            records give way; 8 threads learn, one per partition;
@@ -64,14 +74,26 @@ USAGE
            line, as written by `bench --write-held`); the key of a work is the Wikidata
            id in its file name (Q and digits, between non-alphanumeric characters), else
            its file name without .txt / .txt.zst; says how many works were skipped
-  bench    bits per character on the held-out works of corpus C (folder of .txt,
+  bench    first the self-test, as `learn` (not with --write-held);
+           bits per character on the held-out works of corpus C (folder of .txt,
            one work per file; default: <data>\\corpus, made by `tools library export`) against gzip; validation split unless --unseal yes
            (the sealed test split: only the author opens it); sleeps every K
            thousand characters of training if given; trains on at most MB megabytes;
            --near D uses the nearest context within D bits of Hamming (default 0: off);
-           xz, zstd and PPMd (7-Zip) are measured too when installed; the cold row
-           is real bytes, decoded back; plain PPM is the baseline without scores;
+           rows: monade frozen-global (every held-out work measured by the same trained
+           mind, untouched), monade prequential (the trained mind reads the works in
+           order, learning; history goes on across works), monade cold (a new mind on
+           the held-out text: real bytes, decoded back), plain PPM (the baseline without
+           scores), gzip; xz, zstd and PPMd (7-Zip) when installed; PPMd conditional and
+           xz conditional (training <= 64 MiB): (training + held-out) - training, the
+           compressor sees the training text the mind learned (PPMd memory = the table,
+           at most 4095 MB); invalid UTF-8 is replaced by U+FFFD and counted;
            --memory GB: table of the trained mind (default 3);
+           --save M: after the measure, saves the trained mind in M as a new
+           generation (the previous one is kept; a lost or corrupt mind in M is
+           refused, never overwritten);
+           --mixer on|off: code with the octal mixer instead of the vote with
+           escapes (0.9.8, test T4; default on);
            --held MB: size of the held-out text measured (default 16), fixed order,
            with a fingerprint (same fingerprint = same bytes = comparable numbers);
            --mind M: no training: starts from the mind saved in M (made by `learn`)
@@ -80,12 +102,26 @@ USAGE
            --write-held FILE: writes the keys of the validation and test works of C
            (Wikidata id, else file stem; sorted, one per line) to FILE and stops,
            without training or measuring (the list for `learn --exclude`)
+  words    word signatures (plane 3, 512 bits each) learned by random indexing from the
+           training works of C (never validation or test): counts the units, keeps the K most
+           frequent (default 65536), and for each occurrence adds the index vectors of the
+           neighbours within ±N units (default 4; 1 to 8), turned by their position unless
+           --positions no; --keep: which units make the stream (default nospace: spaces and
+           line breaks dropped; words: letters only); --center yes reads each counter against
+           the corpus-wide one; --limit MB: at most MB megabytes of training text;
+           --near WORDS: prints the 8 nearest words (Hamming distance) of each word
+           of WORDS (separated by spaces or commas);
+           --gold FILE: measures T6 (prereg/v0.9.8.md, gold list prereg/t6-pairs.txt);
+           --out FILE: writes the signatures of the words (text, one per line: 128 hex
+           digits, count, word)
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
   --dir D    folder of origin.txt and specs.txt (default: foundations)
   --runs R   folder of the runs (default: runs)
-  --mind M   folder of the mind (default: mind)
+  --mind M   folder of the mind (default: mind): current.txt names the generation in
+             use (gen-NNNNNN); a lost or corrupt one stops the command and says how to
+             go back to the previous generation, never starts a new mind
   data       MONADE_DATA if set; else D:\\monade-data (C:\\monade-data without a D: drive)
 ";
 
@@ -295,10 +331,29 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "held",
                     "mind",
                     "write-held",
+                    "mixer",
                 ],
                 0,
             )?;
             bench_command(&a)
+        }
+        "words" => {
+            a.only(
+                &[
+                    "corpus",
+                    "limit",
+                    "top",
+                    "window",
+                    "positions",
+                    "keep",
+                    "center",
+                    "near",
+                    "gold",
+                    "out",
+                ],
+                0,
+            )?;
+            words_command(&a)
         }
         "help" | "--help" | "-h" => Ok(USAGE.to_string()),
         other => Err(CliError::Usage(format!("unknown command `{other}`"))),
@@ -708,6 +763,12 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         memory: number(a, "memory")?.map_or(bench::BENCH_MEMORY_DEFAULT, |gb| gb.max(1) << 30),
         held: number(a, "held")?.map_or(bench::HELD_DEFAULT, |mb| mb.max(1) << 20),
         mind: from,
+        mixer: match a.flag("mixer") {
+            None => bench::MIXER_DEFAULT,
+            Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(CliError::Usage("--mixer is on or off".into())),
+        },
     };
     let (out, mind) = bench::run(&corpus, &settings)
         .map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))?;
@@ -715,6 +776,54 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         mindstore::save(&PathBuf::from(save), &mind)?;
     }
     Ok(out)
+}
+
+fn yes_no(a: &Args, name: &str, default: bool) -> Result<bool, CliError> {
+    match a.flag(name) {
+        None => Ok(default),
+        Some("yes") => Ok(true),
+        Some("no") => Ok(false),
+        Some(_) => Err(CliError::Usage(format!("--{name} is yes or no"))),
+    }
+}
+
+fn words_command(a: &Args) -> Result<String, CliError> {
+    use monade_core::signature::{Keep, Settings};
+    let d = Settings::default();
+    let keep = match a.flag("keep") {
+        None => d.keep,
+        Some(k) => Keep::parse(k)
+            .ok_or_else(|| CliError::Usage("--keep is all, nospace or words".into()))?,
+    };
+    let window = match number(a, "window")? {
+        None => d.window,
+        Some(w) => u8::try_from(w).unwrap_or(0),
+    };
+    let sig = Settings {
+        window,
+        positions: yes_no(a, "positions", d.positions)?,
+        keep,
+        top: number(a, "top")?.map_or(d.top, |k| usize::try_from(k).unwrap_or(0)),
+        center: yes_no(a, "center", d.center)?,
+        halve_after: d.halve_after,
+    };
+    sig.check().map_err(|e| CliError::Usage(e.to_string()))?;
+    let settings = words::Settings {
+        sig,
+        limit: number(a, "limit")?.map(|mb| mb << 20),
+        out: a.flag("out").map(PathBuf::from),
+        near: a
+            .flag("near")
+            .map(|n| {
+                n.split([' ', ','])
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        gold: a.flag("gold").map(PathBuf::from),
+    };
+    words::run(&corpus(a), &settings).map_err(CliError::Tool)
 }
 
 /// The command that runs the Python tools: `uv run --project tools monade-tools ARGS`.

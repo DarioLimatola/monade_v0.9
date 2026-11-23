@@ -23,8 +23,9 @@ author) or **Built** (in the code). Full discussion: claude.ai project "Tesserac
 | 3–254 | learned |
 | 255 | unused |
 
-**Decided:** the foundations move into the specifications; no score 255. (In the code today,
-`score.rs` still names 255 "foundational"; nothing sets it.)
+**Decided:** the foundations move into the specifications; no score 255. (In the code, since
+0.9.8, `score.rs` documents 255 as reserved and unused; the constant keeps its old name and the
+byte format is unchanged; nothing sets it.)
 
 ## 3. Protection
 

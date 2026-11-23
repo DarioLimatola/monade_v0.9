@@ -18,7 +18,7 @@
 //!
 //! - [`atom`]: the atom (recursion 0), the synapse; the tensor of 8 atoms; the input gates.
 //! - [`vector`]: the dimensional vector (recursion 1): 24-bit address, function, value; the reserved zone; links.
-//! - [`score`]: the score byte (255 foundational, 2–254 strength, 1 to delete, 0 deleted).
+//! - [`score`]: the score byte (255 reserved and unused, 2–254 strength, 1 the weakest, 0 deleted).
 //! - [`scars`]: what was explored and deleted, in a Bloom filter.
 //! - [`mix`]: the fixed hasher of the tables and the integer logarithm.
 //! - [`mind`]: the reading cycle: contexts, prediction, surprise, score, sleep.
@@ -29,6 +29,11 @@
 //! - [`table`]: the fixed table of contexts: buckets of 8, 1:8 trees, the doorkeeper, 8 partitions.
 //! - [`spelling`]: the spelling of units never seen; the sinks of the coding events.
 //! - [`see`]: secondary escape estimation, the escape learned per class of context (0.9.7).
+//! - [`mixer`]: the octal mixer, every order predicting together bit by bit (0.9.8, T4).
+//!
+//! New in 0.9.8:
+//!
+//! - [`signature`]: word signatures (plane 3 at recursion 2): 512 bits learned by random indexing.
 //!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
@@ -39,11 +44,13 @@ pub mod atom;
 pub mod coder;
 pub mod mind;
 pub mod mix;
+pub mod mixer;
 pub mod origin;
 pub mod record;
 pub mod scars;
 pub mod score;
 pub mod see;
+pub mod signature;
 pub mod size;
 pub mod space;
 pub mod specs;

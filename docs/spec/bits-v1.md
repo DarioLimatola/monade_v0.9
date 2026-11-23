@@ -20,16 +20,36 @@ reads lane `k` and lane `quantity`. Metadata: 1 byte score.
 
 ## Score (1 byte, unsigned)
 
-255 foundational (only the author) · 2–254 strength · 1 to delete · 0 deleted (void).
-(Council 24, Decided: the foundations move into the specifications and 255 is no longer used;
-see `docs/design/constitution.md`. Nothing in the code sets 255.)
+| Value | Meaning |
+|---|---|
+| 255 | reserved, unused |
+| 2–254 | strength |
+| 1 | the weakest live score |
+| 0 | deleted (void) |
 
-Learning: the unit that came +1 in every context of the chain; a link at 254 that is rewarded
-first halves every score of its record (`1 + (s − 1) / 2`). A wrong first choice adds one error
-to its context (decision 2C), never −1 to a score. Sleep −1, 1 → 0. A new link starts at 2;
+255 was "foundational" (set only by the author) in 0.8.0. Council 24 (Decided) moved the
+foundations into the specifications, and 255 is no longer used: nothing sets it, learning never
+reaches it, sleep never deletes it (see `docs/design/constitution.md`). The byte format is
+unchanged and backward compatible: every value keeps its place, and a score byte of any saved
+mind reads the same.
+
+Learning (0.9.7): the unit that came +1 in every context of the chain, up to 254; a link at 254
+that is rewarded first halves every score of its record (`1 + (s − 1) / 2`). A wrong first
+choice adds one error to its context (decision 2C), never −1 to a score. A new link starts at 2;
 the first link of a new context starts at `2 + v` (at most 125), `v` from the order-0 count of
 its unit with the initial frequency of PPMd (information inheritance, 0.9.7,
 `Mind::inherited`). The count of a link in a prediction is `max(score − 1, 1)`.
+
+Sleep (0.9.7, `table.rs`): **no score is ever lowered.** A sleep first tidies: the unreliable
+contexts of decision 2C (wrong more often than they were used) are removed, without scars, with
+the records no context reaches; totals are rebuilt. Then, per partition of the table, only if
+more than 90 % of its records are in use (`FILL_HIGH = 900` ‰), a threshold is chosen: the
+lowest score such that deleting every link of that score or less brings the use down to at most
+75 % (`FILL_LOW = 750` ‰); those links are deleted. With room, no link is deleted. Each deleted
+link leaves a scar (`scars`, a two-generation Bloom filter); a scarred link is not taken back at
+its first sighting after the deletion, only at the second (the doorkeeper's rule).
+(Until 0.9.6 sleep took 1 from every score and deleted the links reaching 0; T10 measured it
+harmful and 0.9.7 replaced it with the rule above.)
 
 ## Word (r = 1), read by its first 3 bits
 
@@ -87,7 +107,7 @@ Logos operators: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE · 5 MATCH · 6
 | input 'a', position 0, function 0 | `20 00 00 00 61 00 00 00` |
 | Logos AND, argument 3, value 0xFF (address 0x201000) | `20 10 00 C3 FF 00 00 00` |
 
-## The mind on disk (0.9.7)
+## The mind on disk (0.9.8)
 
 The mind folder (`mind\` by default) holds `current.txt`, naming the generation folder
 `gen-NNNNNN` in use. A generation holds `manifest.txt` and one `NAME.arena` per arena.
@@ -118,10 +138,24 @@ then for each arena `arena NAME BYTES` followed by one `page HASH` line per 4096
 The manifest may hold one more arena, `learned`: the ids of the training works the mind has
 read, one per line (saved with the mind, so the two never disagree).
 
-Save: a new generation folder is written whole (each file beside its name as `.tmp`, renamed
-when all are complete, manifest last); then `current.txt` is replaced by one rename and the old
-generation removed. Load: every arena of `Mind::ARENAS` must be in the manifest, with its size
-and the hash of every page; a mind without `see` (saved by 0.9.6 or earlier) is refused.
+The header line is a format constant: it names the manifest format, first written by 0.8, not
+the version of Monade that saved the mind, and it does not change while this format holds.
+
+Save (0.9.8): the new generation is written whole in `gen-NNNNNN.tmp` (NNNNNN = 1 + the highest
+generation in the folder; every file flushed to disk, the manifest last), the folder is renamed
+to `gen-NNNNNN`, then `current.txt` is replaced by one rename. Only then is anything removed:
+every generation but the new one and the previous one (kept for recovery), and the folders of
+interrupted saves. A save over a generation whose manifest or arena sizes are wrong is refused.
+
+Load: nothing saved (no `current.txt`, no arena, no complete generation) gives a new mind.
+Otherwise every arena of `Mind::ARENAS` must be in the manifest, with its size and the hash of
+every page (and `learned`, if listed). A `current.txt` that is malformed or names a missing
+generation, a generation without its manifest, an arena missing, of the wrong size or with a
+page that does not match its hash: a hard error, "checkpoint lost or corrupt", which says how to
+go back to the previous generation (write its name in `current.txt`); never a new mind. A mind
+without `see` (saved by 0.9.6 or earlier) is refused. A mind of 0.9.0-alpha (arenas and manifest
+in the mind folder itself, no `current.txt`) still loads; its first save moves it into a
+generation.
 
 ## Coded text (`Mind::encode`)
 
