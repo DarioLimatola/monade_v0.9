@@ -29,6 +29,7 @@
 //! - [`table`]: the fixed table of contexts: buckets of 8, 1:8 trees, the doorkeeper, 8 partitions.
 //! - [`spelling`]: the spelling of units never seen; the sinks of the coding events.
 //! - [`see`]: secondary escape estimation, the escape learned per class of context (0.9.7).
+//! - [`mixer`]: the octal mixer, every order predicting together bit by bit (0.9.8, T4).
 //!
 //! New in 0.9.8:
 //!
@@ -43,6 +44,7 @@ pub mod atom;
 pub mod coder;
 pub mod mind;
 pub mod mix;
+pub mod mixer;
 pub mod origin;
 pub mod record;
 pub mod scars;

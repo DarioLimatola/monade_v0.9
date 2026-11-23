@@ -76,23 +76,46 @@ pub const Q: u32 = 16;
 /// assert_eq!(log2_q16(3) >> 12, 25); // log2 3 = 1.58496…, × 16 = 25.36
 /// ```
 pub fn log2_q16(x: u64) -> u64 {
+    if x < SMALL as u64 {
+        return LOG2_SMALL[x as usize] as u64;
+    }
+    log2_slow(x)
+}
+
+/// Arguments below this read [`log2_q16`] from a table (the binary events of the mixer
+/// have a total of 4096; 0.9.8). The same values as the computation.
+const SMALL: usize = 4097;
+
+static LOG2_SMALL: [u32; SMALL] = {
+    let mut t = [0u32; SMALL];
+    let mut x = 0;
+    while x < SMALL {
+        t[x] = log2_slow(x as u64) as u32;
+        x += 1;
+    }
+    t
+};
+
+const fn log2_slow(x: u64) -> u64 {
     if x <= 1 {
         return 0;
     }
-    let n = 63 - u64::from(x.leading_zeros());
+    let n = 63 - x.leading_zeros() as u64;
     // Mantissa in Q32: m in [2^32, 2^33).
     let mut m: u128 = if n <= 32 {
-        u128::from(x) << (32 - n)
+        (x as u128) << (32 - n)
     } else {
-        u128::from(x) >> (n - 32)
+        (x as u128) >> (n - 32)
     };
     let mut frac = 0u64;
-    for i in 1..=Q {
+    let mut i = 1;
+    while i <= Q {
         m = (m * m) >> 32;
         if m >= (1u128 << 33) {
             m >>= 1;
             frac |= 1 << (Q - i);
         }
+        i += 1;
     }
     (n << Q) | frac
 }
@@ -120,6 +143,13 @@ mod tests {
         assert!((1_306_234..=1_306_238).contains(&l), "{l}");
         assert_eq!(cost_q16(1, 2), 1 << 16);
         assert_eq!(cost_q16(4, 4), 0);
+    }
+
+    #[test]
+    fn the_table_equals_the_computation() {
+        for x in 0..SMALL as u64 + 3 {
+            assert_eq!(log2_q16(x), log2_slow(x), "{x}");
+        }
     }
 
     #[test]

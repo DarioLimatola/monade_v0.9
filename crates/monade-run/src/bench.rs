@@ -259,6 +259,9 @@ pub struct Settings {
     /// Start from the mind saved in this folder (made by `learn`) instead of training one; the
     /// loaded mind is never saved back.
     pub mind: Option<PathBuf>,
+    /// Code with the octal mixer (0.9.8, T4) instead of the vote with escapes: the trained,
+    /// frozen and cold minds alike.
+    pub mixer: bool,
 }
 
 /// The table of the saved mind (`learn`, Specchio): 6 GB, fixed (16 GB of RAM leave room
@@ -268,6 +271,9 @@ pub const MEMORY_DEFAULT: u64 = 6 << 30;
 pub const BENCH_MEMORY_DEFAULT: u64 = 3 << 30;
 /// The default size of the held-out text measured: 16 MB.
 pub const HELD_DEFAULT: u64 = 16 << 20;
+/// Whether the bench codes with the octal mixer when not told (0.9.8, T4: measured better by
+/// 0.15 bits per character after training, 0.13 cold, and not slower on the held-out measure).
+pub const MIXER_DEFAULT: bool = true;
 
 /// The training works, in a fixed order mixed by hash (languages and authors interleaved).
 pub fn training(all: &[Work]) -> Vec<&Work> {
@@ -495,6 +501,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         }
     };
     mind.set_near(s.near);
+    mind.set_mixer(s.mixer);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
     let mut since_sleep = 0u64;
@@ -601,17 +608,19 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     // Cold: a new mind writes the held-out works as real bits; another new mind decodes them;
     // the plain PPM measures the same text at the same time, in its own thread.
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
-    let near = s.near;
+    let (near, mixer) = (s.near, s.mixer);
     eprintln!("bench: cold PPM and encode/decode start");
     let cold_start = Instant::now();
     let (ppm_q16, coded, cold, decoded) = std::thread::scope(|sc| {
         let ppm_thread = sc.spawn(|| crate::ppm::Ppm::new().read(&held_text));
         let mut cold_mind = Mind::with_memory(cold_bytes);
         cold_mind.set_near(near);
+        cold_mind.set_mixer(mixer);
         let (coded, cold) = cold_mind.encode(&held_text);
         drop(cold_mind);
         let mut decoder = Mind::with_memory(cold_bytes);
         decoder.set_near(near);
+        decoder.set_mixer(mixer);
         let decoded = decoder
             .decode(&coded)
             .map(|t| t == held_text)
@@ -872,6 +881,7 @@ mod tests {
             memory: 64 << 20,
             held: HELD_DEFAULT,
             mind,
+            mixer: true,
         };
         let saved = d.join("mind");
         // No mind there: an error, not a new mind.
@@ -930,6 +940,7 @@ mod tests {
             memory: 64 << 20,
             held: HELD_DEFAULT,
             mind: None,
+            mixer: false,
         };
         let (out, _) = run(&d, &s).unwrap();
         assert!(out.contains("verdict"), "{out}");
@@ -1006,6 +1017,7 @@ mod tests {
             memory: 64 << 20,
             held: HELD_DEFAULT,
             mind: None,
+            mixer: false,
         };
         let (out, _) = run(&d, &s).unwrap();
         let all = works(&d).unwrap();

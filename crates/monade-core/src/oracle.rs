@@ -230,6 +230,31 @@ pub fn state_hash(words: &[Word]) -> u64 {
     h
 }
 
+/// The counts of the units `(id, count)` whose tag ([`crate::table`]) has the bits `0 … j-1`
+/// of `prefix`, split by bit `j` (0, 1): one unit at a time, bit by bit.
+pub fn prefix_split(units: &[(u32, u64)], j: usize, prefix: u64) -> (u64, u64) {
+    let (mut n0, mut n1) = (0, 0);
+    for &(id, c) in units {
+        let t = crate::table::tag(id);
+        if (0..j).all(|b| (t >> b) & 1 == (prefix >> b) & 1) {
+            if (t >> j) & 1 == 0 {
+                n0 += c;
+            } else {
+                n1 += c;
+            }
+        }
+    }
+    (n0, n1)
+}
+
+/// The stretch of a 12-bit probability, by search: the smallest `x` in `-2047 … 2047` whose
+/// squash reaches `p` (2047 if none).
+pub fn stretch(p: i32) -> i32 {
+    (-2047..=2047)
+        .find(|&x| crate::mixer::squash(x) >= p)
+        .unwrap_or(2047)
+}
+
 /// The 512 bits of a block, bit `i` = bit `i mod 64` of word `i / 64`.
 fn block_bits(b: &crate::word::Block) -> [bool; 512] {
     let mut out = [false; 512];

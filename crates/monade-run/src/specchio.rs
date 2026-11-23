@@ -309,6 +309,7 @@ impl Specchio {
                 memory: bench::BENCH_MEMORY_DEFAULT,
                 held: bench::HELD_DEFAULT,
                 mind: None,
+                mixer: bench::MIXER_DEFAULT,
             };
             match bench::run(&corpus, &s) {
                 Ok((out, _)) => out,

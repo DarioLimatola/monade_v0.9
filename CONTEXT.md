@@ -91,7 +91,9 @@ crates/
     src/signature.rs  0.9.8: word signatures (plane 3, one 512-bit block), random indexing
     src/mind.rs       v8: the reading cycle (units, contexts, vote with escape and
                       exclusion, surprise, score, inheritance, sleep, prediction), the
-                      coder of a text, the arenas (`Mind::ARENAS`, 7 names)
+                      coder of a text, the arenas (`Mind::ARENAS`, 8 names)
+    src/mixer.rs      the octal mixer (0.9.8, T4): every order predicts each bit of the unit's
+                      tag; logistic mixing, adaptive maps, integers; arena `mixer`
     src/oracle.rs     slow references + state_hash() (tests / feature `oracle`)
   monade-run/         CLI, the only writer of point 0 and specs
     src/main.rs       the commands; self-test ring 1 (the checks before `learn`, `bench`)
