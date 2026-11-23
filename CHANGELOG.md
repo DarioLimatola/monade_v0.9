@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.8 — (in progress)
+
+- **Lost checkpoints are hard errors (F-03):** a `current.txt` that is malformed or names a
+  missing generation, a generation without its manifest, an arena missing, of the wrong size or
+  with a bad page: "checkpoint lost or corrupt", with how to go back to the previous generation
+  (PowerShell `Set-Content` on `current.txt`); never a new mind. Only nothing saved gives a new
+  mind; a mind of 0.9.0-alpha still loads. A save writes `gen-NNNNNN.tmp`, renames it, then
+  switches `current.txt`; the previous generation is kept, and a save over a lost checkpoint is
+  refused. Failure-injection tests for every case and for saves interrupted at each step.
+- **Docs brought to 0.9.7 (F-13):** `bits-v1.md` and `score.rs` describe the deployed sleep (no
+  score lowered; pruning only above 90 % down to 75 %; 2C; scars) and 255 as reserved and unused
+  (format unchanged); `Score::decay` removed (unused); `mind.rs` module doc; `monade-run` usage
+  (self-test, `--save`, `sleep`, `specchio` options).
+- **Design:** `docs/design/addresses-and-planes.md` (Decided 2026-11-23, not yet implemented):
+  plane `n` at recursion `n − 1`, addresses from learned features, the mixer as the gate, tests
+  T6 and R17.
+
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint

@@ -42,6 +42,10 @@ Recursion (size, rule 1) and abstraction plane (meaning) are independent axes. T
 In 0.9.7 only planes 1–2 are built (characters, units of at most 8 characters, contexts of up
 to 8 units).
 
+Where the element of each plane lives (plane `n` at recursion `n − 1`), addresses made of learned
+features instead of hashes, and the mixer as the gate of every plane, concept and program:
+`addresses-and-planes.md` (Decided 2026-11-23, not yet implemented).
+
 ## Concepts (Decided)
 
 - **Data** concepts are changed in place.

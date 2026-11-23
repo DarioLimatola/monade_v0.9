@@ -1,8 +1,10 @@
 //! `monade-run`: the command line of the Monade.
 //!
 //! The only writer of point 0 and of the specifications; it also verifies the
-//! Monade (`check`), and runs the mind (`read`, `predict`, `sleep`, `stats`, `bench`). Errors are values: every
-//! command returns its text or an error, and `main` prints it.
+//! Monade (`check`), runs the mind (`read`, `predict`, `sleep`, `stats`, `learn`, `bench`) and
+//! serves its interface (`specchio`). Before `learn` and `bench` the checks run as a self-test
+//! (ring 1): if one fails, nothing runs. Errors are values: every command returns its text or an
+//! error, and `main` prints it.
 
 #![forbid(unsafe_code)]
 
@@ -35,7 +37,7 @@ USAGE
   monade-run sleep   [--mind M]
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
-  monade-run specchio [--port P] [--open no]
+  monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
   monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB]
   monade-run bench   [--corpus C] --write-held FILE
@@ -51,9 +53,13 @@ USAGE
            learns; prints bits per character and saves the mind
   predict  the 8 best candidates for what follows TEXT; with --length N, the
            continuation of N units (the mind does not learn)
-  sleep    every learned score -1; links reaching 0 are deleted and leave a scar
+  sleep    tidies the mind: no score is lowered; unreliable contexts are removed; only
+           when a partition of the table is more than 90% full, the weakest links are
+           deleted (from the lowest score up) until it is at most 75% full; each
+           deleted link leaves a scar and comes back only at its second sighting
   stats    what is in the mind
-  learn    the mind reads the training works of corpus C (never validation or test),
+  learn    first the self-test (the checks of `check`; if one fails, nothing runs);
+           then the mind reads the training works of corpus C (never validation or test),
            saving as it goes; resumable (the works read are saved with the mind);
            the table of contexts has GB gigabytes (default 6, fixed): when full the weakest
            records give way; 8 threads learn, one per partition;
@@ -64,7 +70,8 @@ USAGE
            line, as written by `bench --write-held`); the key of a work is the Wikidata
            id in its file name (Q and digits, between non-alphanumeric characters), else
            its file name without .txt / .txt.zst; says how many works were skipped
-  bench    bits per character on the held-out works of corpus C (folder of .txt,
+  bench    first the self-test, as `learn` (not with --write-held);
+           bits per character on the held-out works of corpus C (folder of .txt,
            one work per file; default: <data>\\corpus, made by `tools library export`) against gzip; validation split unless --unseal yes
            (the sealed test split: only the author opens it); sleeps every K
            thousand characters of training if given; trains on at most MB megabytes;
@@ -72,6 +79,9 @@ USAGE
            xz, zstd and PPMd (7-Zip) are measured too when installed; the cold row
            is real bytes, decoded back; plain PPM is the baseline without scores;
            --memory GB: table of the trained mind (default 3);
+           --save M: after the measure, saves the trained mind in M as a new
+           generation (the previous one is kept; a lost or corrupt mind in M is
+           refused, never overwritten);
            --held MB: size of the held-out text measured (default 16), fixed order,
            with a fingerprint (same fingerprint = same bytes = comparable numbers);
            --mind M: no training: starts from the mind saved in M (made by `learn`)
@@ -85,7 +95,9 @@ USAGE
 OPTIONS
   --dir D    folder of origin.txt and specs.txt (default: foundations)
   --runs R   folder of the runs (default: runs)
-  --mind M   folder of the mind (default: mind)
+  --mind M   folder of the mind (default: mind): current.txt names the generation in
+             use (gen-NNNNNN); a lost or corrupt one stops the command and says how to
+             go back to the previous generation, never starts a new mind
   data       MONADE_DATA if set; else D:\\monade-data (C:\\monade-data without a D: drive)
 ";
 

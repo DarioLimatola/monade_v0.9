@@ -22,7 +22,9 @@ by the same `record` module.
   source of truth; its technical part is copied in `docs/design/structure-v8.md`
   (with the parliament in `docs/design/parliament.md`), extended by council 24 in
   `docs/design/constitution.md` (three layers, scores, protection, self-test) and
-  `docs/design/grammar.md` (8 recursive rules, planes, Logos rules). The start document
+  `docs/design/grammar.md` (8 recursive rules, planes, Logos rules), and by
+  `docs/design/addresses-and-planes.md` (plane `n` at recursion `n − 1`, addresses from learned
+  features, the mixer as the gate; Decided 2026-11-23, not yet implemented). The start document
   of this repository, historical, is `docs/history/monade_v0.8.md`.
   Anything not confirmed there is labelled **Proposed**.
 - Wording: where a conventional technical term exists, use it (e.g. **seed**).
@@ -76,7 +78,7 @@ crates/
     src/atom.rs       v8: the atom (synapse), Tensor8, input gates, character classes
     src/vector.rs     v8: the word readings (void, 8 atoms, vector), Address (24 bits,
                       8 octal digits), reserved zone, Logos, Link
-    src/score.rs      v8: the score byte (255 foundational … 0 deleted)
+    src/score.rs      v8: the score byte (255 reserved, unused … 0 deleted)
     src/scars.rs      v8: Bloom filter of deletions, two generations
     src/mix.rs        fixed hasher for the tables, log2 in Q16
     src/coder.rs      range coder (encode/decode proves the code length), Fenwick tree
@@ -97,7 +99,8 @@ crates/
     src/runs.rs       run folders: runs/YYYYMMDD-HHMMSS/{run.json, results.jsonl}
     src/store.rs      foundations on disk (origin.txt, specs.txt)
     src/mindstore.rs  the mind on disk: mind/current.txt names gen-NNNNNN/ with
-                      <arena>.arena + manifest.txt (BLAKE3 per page); atomic save
+                      <arena>.arena + manifest.txt (BLAKE3 per page); atomic save, the
+                      previous generation kept; a lost checkpoint is a hard error
     src/bench.rs      `bench`: splits by work; trained, frozen, cold (coded and decoded),
                       plain PPM vs compressors, on held-out text with a fingerprint
     src/learn.rs      `learn`: the saved mind reads the training works (resumable)
@@ -108,7 +111,7 @@ crates/
   xtask/              `cargo all`: every check
 tools/                Python tools with uv (outside the mind): doctor, dataset cards, crawler
 fuzz/                 cargo-fuzz target for the log readers (Linux, nightly)
-docs/design           structure v8, constitution, grammar, parliament
+docs/design           structure v8, constitution, grammar, addresses and planes, parliament
 docs/spec             bit formats (bits-v1.md)
 docs/history          documents kept as written (monade_v0.8.md)
 prereg/               pre-registered experiments (v0.8-cycle.md, v0.9.7.md)

@@ -1,4 +1,4 @@
-//! The mind of 0.8.0: the reading cycle, prediction, score, sleep and code length.
+//! The mind of 0.9.7: the reading cycle, prediction, score, sleep and code length.
 //!
 //! The cycle, for every unit of the input:
 //!
@@ -10,15 +10,19 @@
 //! 3. virtualization: when the longest exact context was never seen, the nearest
 //!    known context by Hamming distance of its sketch can take its place
 //!    ([`Mind::set_near`]; off by default);
-//! 4. the contexts vote, from the longest to the shortest (escape and exclusion,
-//!    as in PPM, method C); a unit never seen is spelled byte by byte;
+//! 4. the contexts vote, from the longest to the shortest, as in PPM: each with an escape
+//!    learned per class of context (SEE, [`crate::see`], starting from method C), and after an
+//!    escape the units already offered are excluded (contexts of up to [`EXCLUDE_MAX`] units);
+//!    a unit never seen is spelled byte by byte;
 //! 5. the surprise is the code length of what really came, in bits (integers, Q16);
-//! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
-//!    if wrong, −1 in the context that made it; a new link starts low (2);
-//! 7. sleep (0.9.7): no score is lowered; only when the table is nearly full are the weakest
-//!    links deleted, from the lowest score upward, until it has room again; each deletion
-//!    leaves a scar, and a scarred link comes back at its second sighting
-//!    ([`crate::table`]).
+//! 6. score: the unit that came +1 (up to 254) in every context; a wrong first choice counts
+//!    one error in its context (decision 2C), never −1 to a score; a new link starts at 2, the
+//!    first link of a new context higher, from the order-0 count of its unit (information
+//!    inheritance, 0.9.7);
+//! 7. sleep (0.9.7): no score is lowered; unreliable contexts (2C) are removed; only when a
+//!    partition of the table is more than 90 % full are the weakest links deleted, from the
+//!    lowest score upward, until it is at most 75 % full; each deletion leaves a scar, and a
+//!    scarred link comes back at its second sighting ([`crate::table`]).
 //!
 //! Every context holds at most 8 links (1:8), each a unit with its score.
 //! The code length is proven by a real coder ([`Mind::encode`], [`Mind::decode`]):

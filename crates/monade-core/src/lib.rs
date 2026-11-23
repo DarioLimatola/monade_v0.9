@@ -18,7 +18,7 @@
 //!
 //! - [`atom`]: the atom (recursion 0), the synapse; the tensor of 8 atoms; the input gates.
 //! - [`vector`]: the dimensional vector (recursion 1): 24-bit address, function, value; the reserved zone; links.
-//! - [`score`]: the score byte (255 foundational, 2–254 strength, 1 to delete, 0 deleted).
+//! - [`score`]: the score byte (255 reserved and unused, 2–254 strength, 1 the weakest, 0 deleted).
 //! - [`scars`]: what was explored and deleted, in a Bloom filter.
 //! - [`mix`]: the fixed hasher of the tables and the integer logarithm.
 //! - [`mind`]: the reading cycle: contexts, prediction, surprise, score, sleep.
