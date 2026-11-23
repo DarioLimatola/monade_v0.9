@@ -1,3 +1,5 @@
+> Historical: the start document of 0.8.0 (2026-11-21), kept as written. Superseded by the code, `CONTEXT.md`, `docs/design/` and `docs/spec/bits-v1.md`.
+
 # Monade 0.8 — start document for the new repository
 
 **Date:** 2026-11-21 · **Version:** 0.8.0 · **Status:** design decided by the author, implementation not started.

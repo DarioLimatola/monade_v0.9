@@ -20,8 +20,10 @@ by the same `record` module.
 - The mind may propose, never write foundations.
 - The design lives in the claude.ai project "Tesseract": **structure v8** is the single
   source of truth; its technical part is copied in `docs/design/structure-v8.md`
-  (with the parliament in `docs/design/parliament.md`); the start document of this
-  repository is `monade_v0.8.md`.
+  (with the parliament in `docs/design/parliament.md`), extended by council 24 in
+  `docs/design/constitution.md` (three layers, scores, protection, self-test) and
+  `docs/design/grammar.md` (8 recursive rules, planes, Logos rules). The start document
+  of this repository, historical, is `docs/history/monade_v0.8.md`.
   Anything not confirmed there is labelled **Proposed**.
 - Wording: where a conventional technical term exists, use it (e.g. **seed**).
 
@@ -36,12 +38,12 @@ Italian, brief and essential; instructions for Windows.
    one is property-tested against it (`proptest`).
 2. No `unsafe` (forbidden by lint). No floating point in `monade-core`: no
    floating-point type even in comments (checked by `cargo all`). Floating point
-   will be allowed only in virtualizations, outside the core (none in 0.8.0).
+   will be allowed only in virtualizations, outside the core (none yet).
    Never the old name of the author in this repository: write "the author".
 3. Reuse well-maintained open-source libraries where possible and efficient (a
    criterion of good programming). `monade-core` keeps few, vetted ones (today only the
    official `blake3`). `monade-run` uses `serde`, `serde_json`, `tiny_http` (Specchio), `flate2` (the gzip
-   baseline) and `blake3`. The Python tools in `tools/` use `blake3`; they run outside the mind.
+   baseline), `ruzstd` (reading `.txt.zst`) and `blake3`. The Python tools in `tools/` use `blake3`; they run outside the mind.
 4. Errors are values; library code never panics on bad input.
 5. Every public item has documentation and a runnable example.
 6. Small modules, one job each; tests next to the code.
@@ -79,18 +81,25 @@ crates/
     src/mix.rs        fixed hasher for the tables, log2 in Q16
     src/coder.rs      range coder (encode/decode proves the code length), Fenwick tree
     src/table.rs      v8: fixed arenas of contexts (buckets of 8, key column, contexts
-                      that branch 1:8 with totals, doorkeeper, errors apart, 8 partitions)
+                      that branch 1:8 with totals, doorkeeper, errors apart, Space-Saving
+                      at the deepest level, 8 partitions)
     src/spelling.rs   spelling of units never seen; the sinks of the coding events
-    src/mind.rs       v8: the reading cycle (units, contexts, vote, surprise, score,
-                      sleep, prediction), arenas
+    src/see.rs        SEE: the escape learned per class of context (order, distinct units,
+                      total); 576 cells, saved in the arena `see` (0.9.7)
+    src/mind.rs       v8: the reading cycle (units, contexts, vote with escape and
+                      exclusion, surprise, score, inheritance, sleep, prediction), the
+                      coder of a text, the arenas (`Mind::ARENAS`, 7 names)
     src/oracle.rs     slow references + state_hash() (tests / feature `oracle`)
   monade-run/         CLI, the only writer of point 0 and specs
+    src/main.rs       the commands; self-test ring 1 (the checks before `learn`, `bench`)
     src/check.rs      `check`: 18 checks (16 foundations of 0.6.5, structure.golden,
                       mind.determinism) in words and numbers
     src/runs.rs       run folders: runs/YYYYMMDD-HHMMSS/{run.json, results.jsonl}
     src/store.rs      foundations on disk (origin.txt, specs.txt)
-    src/mindstore.rs  the mind on disk: mind/<arena>.arena + manifest.txt (BLAKE3 per page)
-    src/bench.rs      `bench`: splits by work, bits per character vs compressors
+    src/mindstore.rs  the mind on disk: mind/current.txt names gen-NNNNNN/ with
+                      <arena>.arena + manifest.txt (BLAKE3 per page); atomic save
+    src/bench.rs      `bench`: splits by work; trained, frozen, cold (coded and decoded),
+                      plain PPM vs compressors, on held-out text with a fingerprint
     src/learn.rs      `learn`: the saved mind reads the training works (resumable)
     src/ppm.rs        the plain PPM baseline of `bench` (council 21)
     src/talk.rs       the text of a prediction: probabilities, continuation, copy indicator
@@ -99,8 +108,10 @@ crates/
   xtask/              `cargo all`: every check
 tools/                Python tools with uv (outside the mind): doctor, dataset cards, crawler
 fuzz/                 cargo-fuzz target for the log readers (Linux, nightly)
-docs/design           structure v8, parliament · docs/spec  bit formats (bits-v1.md)
-prereg/               pre-registered experiments (v0.8-cycle.md)
+docs/design           structure v8, constitution, grammar, parliament
+docs/spec             bit formats (bits-v1.md)
+docs/history          documents kept as written (monade_v0.8.md)
+prereg/               pre-registered experiments (v0.8-cycle.md, v0.9.7.md)
 .github/workflows/ci.yml   Windows + Linux; nightly fuzzing
 ```
 
@@ -160,28 +171,46 @@ prereg/               pre-registered experiments (v0.8-cycle.md)
   (`000 | logic | quantity`) + 1 byte score. Vector = address 3 bytes BE (digit
   `dk` = bits `21-3k..23-3k`), function 1 byte, value u32 LE. Polymorphism by
   address; reserved zone `d1 = d2 = 0`; input at `d3 = 0`, Logos at `d3 = 1`.
-- **The mind of 0.8.0 (Built):** see the module doc of `mind.rs`. Units are tokens of
-  at most 8 characters; the context is the last 8 units (words and separators), not
-  yet 8 words; abstraction levels above the unit (word, concept …) are not built yet.
-  One writer, no partitions, no threads yet (Deferred). Floating point: none.
-- **Manifest of the mind:** `mind/manifest.txt`, plain lines (`arena`, `page`), not yet
-  the `record` format named in `monade_v0.8.md` (Proposed: move to it later).
+- **The mind of 0.9.7 (Built):** a counting, PPM-like model. Units are tokens of at most
+  8 characters; the context is the last 8 units (words and separators), not yet 8 words;
+  abstraction planes above the unit (word, concept …) are not built yet. Contexts in a
+  fixed table, 8 partitions (one thread each in bulk learning); large contexts branch 1:8.
+  Escape learned by SEE, exclusion up to 256 units, information inheritance, range coder.
+  Floating point: none.
+- **Manifest of the mind:** `manifest.txt` in the generation folder, plain lines (`arena`,
+  `page`), not yet the `record` format named in `docs/history/monade_v0.8.md` (Proposed:
+  move to it later). Format in `docs/spec/bits-v1.md`.
 - **Defaults pending pre-registration:** no sleep in `bench` unless `--sleep-every`;
-  nearest context off (`--near 0`); new link score 2. Smoke numbers in CHANGELOG.
+  nearest context off (`--near 0`); new link score 2 (the first link of a new context
+  inherits, 0.9.7). Sleep measured harmful on the reference run (T10, 0.9.6). Numbers in
+  CHANGELOG.
 
 ## Order of writing
 
-1. 0.8.0: formats of structure v8, the reading cycle, the measure (this version).
-2. Next: the pre-registered run on the public-domain corpus (it/en/de, 100–500 MB);
-   then words of up to 8 tokens, concepts (neurons), partitions with one writer each.
+1. 0.8.0: formats of structure v8, the reading cycle, the measure.
+2. 0.9.x: the corpus, the engine (fixed table, 1:8 trees, partitions), the compression track
+   (0.9.7: exclusion, SEE, inheritance, self-test ring 1).
+3. Next (`prereg/v0.9.7.md`): the mixer (T4), sleep that does not cost bits (T10), `bench
+   --mind` (T11), a faster held-out measure; then 0.10, executable concepts and Logos.
 
-## Commands (Windows: PowerShell or cmd, same commands)
+## Commands (Windows PowerShell)
 
-```
-cargo all
+```powershell
+cargo all                                          # must end "all checks passed"
 cargo run -p monade-run -- check
-cargo run --release -p monade-run -- bench --corpus D:\monade-data\corpus
+cargo run --release -p monade-run -- learn         # <data>\corpus into mind\
+cargo run --release -p monade-run -- specchio
 ```
+
+Data: `MONADE_DATA`, else `D:\monade-data`, or `C:\monade-data` without a D: drive. The
+reference run (fixed corpus and command in `prereg\v0.9.7.md`; compare only equal fingerprints):
+
+```powershell
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+cargo run --release -p monade-run -- bench --corpus C:\monade-data\ref-0.9.6 --memory 1 --held 2 --limit 20 | Tee-Object runs\ref-<version>.txt
+```
+
+Where 1.97.0 cannot be downloaded: `$env:RUSTUP_TOOLCHAIN = "stable"`.
 
 ## Sessions
 
@@ -189,7 +218,10 @@ cargo run --release -p monade-run -- bench --corpus D:\monade-data\corpus
   rules, plan in `prereg/v0.9.7.md`). Reference run fixed on the author's PC. Exclusion up to 256
   units, SEE, information inheritance, self-test ring 1. Cold monade beats plain PPM. Sleep
   measured harmful (T10): to fix next. The toolchain may be overridden with
-  `RUSTUP_TOOLCHAIN=stable` where 1.97.0 cannot be downloaded.
+  `RUSTUP_TOOLCHAIN=stable` where 1.97.0 cannot be downloaded. Reference run of 0.9.7:
+  trained 1.831 bpc (below PPMd 1.877), frozen 1.997, cold 2.030; held-out measure 3 s → 29 s.
+  Docs brought to 0.9.7 (README, bits-v1 with arena `see`, constitution and grammar);
+  `monade_v0.8.md` moved to `docs/history/`.
 - 2026-11-23 — 0.9.6 (v0.096): step 2b (1:8 trees, doorkeeper, atomic save, frozen measure).
   On a sample of the real corpus monade cold 3.114 bpc beats plain PPM 3.134. Decided for 0.10:
   executable concepts; the head of a structure is implicit in its address (option C).

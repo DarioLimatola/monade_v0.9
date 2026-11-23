@@ -132,29 +132,6 @@ fn strength(r: &Rec) -> u64 {
 /// The check of a scar for (context key, unit), shared by the threads.
 pub type ScarCheck<'a> = &'a (dyn Fn(u64, u32) -> bool + Sync);
 
-/// The links of a small context (one record), in order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Links {
-    /// Unit ids and their scores.
-    pub items: Vec<(u32, Score)>,
-}
-
-impl Links {
-    /// The links, in order.
-    pub fn links(&self) -> impl Iterator<Item = (u32, Score)> + '_ {
-        self.items.iter().copied()
-    }
-
-    /// The strongest link (ties: the first).
-    pub fn best(&self) -> Option<u32> {
-        self.items
-            .iter()
-            .enumerate()
-            .max_by_key(|&(k, &(_, s))| (s, core::cmp::Reverse(k)))
-            .map(|(_, &(id, _))| id)
-    }
-}
-
 /// One partition: a fixed arena of records in buckets of 8, and the doorkeeper.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -867,18 +844,6 @@ impl Table {
     pub fn contains(&self, key: u64) -> bool {
         let (p, k) = self.part(key);
         p.slot(k).is_some()
-    }
-
-    /// The links of a small context (None when absent or when it has branched).
-    pub fn leaf_links(&self, key: u64) -> Option<Links> {
-        let (p, k) = self.part(key);
-        let r = &p.recs[p.slot(k)?];
-        if is_node(r) {
-            return None;
-        }
-        Some(Links {
-            items: (0..len(r)).map(|j| (id_at(r, j), score_at(r, j))).collect(),
-        })
     }
 
     /// The strongest unit of a context.
