@@ -291,7 +291,7 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
         if s.limit.is_some_and(|l| bytes >= l) {
             break;
         }
-        let (_, text) = item.map_err(|e| e.to_string())?;
+        let (_, text, _) = item.map_err(|e| e.to_string())?;
         bytes += text.len() as u64;
         counts.add_text(&text, st.keep);
         used.push(w);
@@ -305,7 +305,7 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
     let start = Instant::now();
     let mut learner = Learner::new(dict, &Space::genesis(), *st).map_err(|e| e.to_string())?;
     for item in prefetch(&used) {
-        let (_, text) = item.map_err(|e| e.to_string())?;
+        let (_, text, _) = item.map_err(|e| e.to_string())?;
         learner.learn(&text);
     }
     let learn_ms = start.elapsed().as_millis();
