@@ -4,6 +4,10 @@
 //! from "explored and found useless". The scars keep that difference at a cost of a
 //! few bits per structure. Two generations: a scar fades after two sleeps.
 //!
+//! A scar delays, it does not forbid (0.9.7): the table lets a scarred link come back at its
+//! second sighting, as the doorkeeper does for a new context ([`crate::table`]). Measured
+//! with the table under pressure, a scar that forbade until it faded cost bits.
+//!
 //! A Bloom filter never forgets a scar it holds (no false negatives); it may rarely
 //! report a scar for a structure never deleted (a false positive).
 //!

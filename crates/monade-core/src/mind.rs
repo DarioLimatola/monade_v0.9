@@ -15,7 +15,10 @@
 //! 5. the surprise is the code length of what really came, in bits (integers, Q16);
 //! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
 //!    if wrong, −1 in the context that made it; a new link starts low (2);
-//! 7. sleep: every score −1; 1 becomes 0 (deleted), and the deletion leaves a scar.
+//! 7. sleep (0.9.7): no score is lowered; only when the table is nearly full are the weakest
+//!    links deleted, from the lowest score upward, until it has room again; each deletion
+//!    leaves a scar, and a scarred link comes back at its second sighting
+//!    ([`crate::table`]).
 //!
 //! Every context holds at most 8 links (1:8), each a unit with its score.
 //! The code length is proven by a real coder ([`Mind::encode`], [`Mind::decode`]):
@@ -134,10 +137,20 @@ impl Reading {
 pub struct Sleep {
     /// Links before the sleep.
     pub links_before: u64,
-    /// Links deleted (each leaves a scar).
+    /// Links deleted (each leaves a scar, except those of unreliable contexts).
     pub deleted: u64,
-    /// Contexts left empty and removed.
+    /// Contexts removed (left without links, or unreliable).
     pub contexts_removed: u64,
+    /// Unreliable contexts removed (decision 2C: wrong more often than used).
+    pub unreliable: u64,
+    /// The highest score deleted (0: memory had room, nothing was deleted).
+    pub threshold: u8,
+    /// Records of the table.
+    pub records: u64,
+    /// Records in use before the sleep.
+    pub used_before: u64,
+    /// Records in use after the sleep.
+    pub used_after: u64,
 }
 
 /// One candidate of a prediction.
@@ -787,8 +800,11 @@ impl Mind {
         (out, orders)
     }
 
-    /// Sleep: every learned score −1; links reaching 0 are deleted and leave a scar;
-    /// a context wrong more often than it was used is pruned (decision 2C).
+    /// Sleep: the scars age one generation; a context wrong more often than it was used is
+    /// pruned (decision 2C); no score is lowered, and links are deleted only when memory needs
+    /// it: above [`crate::table::FILL_HIGH`] of the records in use, the weakest go (from the
+    /// lowest score upward) until the use is at most [`crate::table::FILL_LOW`]. Each deleted
+    /// link leaves a scar.
     pub fn sleep(&mut self) -> Sleep {
         let mut s = Sleep::default();
         self.scars.sleep();
@@ -1212,17 +1228,30 @@ mod tests {
     }
 
     #[test]
-    fn sleep_deletes_weak_links_and_scars_them() {
+    fn sleep_keeps_knowledge_with_room_and_prunes_the_weakest_when_full() {
+        // With room: no link deleted, no score lowered, no scar.
         let mut m = Mind::new();
         m.read(TEXT);
-        let before = m.stats();
-        let s1 = m.sleep();
-        let s2 = m.sleep();
-        assert_eq!(s1.links_before, before.links);
-        assert!(s2.deleted > 0);
-        // Links of pruned unreliable contexts (decision 2C) leave no scar.
-        assert!(m.stats().scars <= s1.deleted + s2.deleted && m.stats().scars > 0);
-        assert!(m.stats().links < before.links);
+        let links = m.stats().links;
+        let before: Vec<_> = m.contexts.records().collect();
+        let s = m.sleep();
+        assert_eq!(s.links_before, links);
+        assert_eq!((s.deleted, s.threshold, m.stats().scars), (0, 0, 0));
+        assert_eq!(m.contexts.records().collect::<Vec<_>>(), before);
+        // Nearly full (1024 records): the weakest go, each with a scar, until there is room.
+        let mut f = Mind::with_memory(1 << 16);
+        let text: String = (0..6000u64)
+            .map(|i| format!("w{} ", (i * 7919) % 1009))
+            .collect();
+        f.learn_bulk(&text);
+        let full: Vec<_> = f.contexts.records().collect();
+        let s = f.sleep();
+        assert!(s.threshold > 0 && s.deleted > s.unreliable, "{s:?}");
+        assert!(s.used_after * 1000 <= s.records * crate::table::FILL_LOW);
+        assert!(f.stats().scars > 0 && f.stats().scars <= s.deleted);
+        assert_eq!(f.stats().links, s.links_before - s.deleted);
+        // The control that must fail: under pressure the links are not all kept.
+        assert_ne!(f.contexts.records().collect::<Vec<_>>(), full);
     }
 
     #[test]
