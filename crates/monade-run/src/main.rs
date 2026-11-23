@@ -36,8 +36,8 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB]
-  monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
+  monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
@@ -72,6 +72,8 @@ USAGE
            xz, zstd and PPMd (7-Zip) are measured too when installed; the cold row
            is real bytes, decoded back; plain PPM is the baseline without scores;
            --memory GB: table of the trained mind (default 3);
+           --mixer on|off: code with the octal mixer instead of the vote with
+           escapes (0.9.8, test T4; default on);
            --held MB: size of the held-out text measured (default 16), fixed order,
            with a fingerprint (same fingerprint = same bytes = comparable numbers);
            --mind M: no training: starts from the mind saved in M (made by `learn`)
@@ -295,6 +297,7 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "held",
                     "mind",
                     "write-held",
+                    "mixer",
                 ],
                 0,
             )?;
@@ -708,6 +711,12 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         memory: number(a, "memory")?.map_or(bench::BENCH_MEMORY_DEFAULT, |gb| gb.max(1) << 30),
         held: number(a, "held")?.map_or(bench::HELD_DEFAULT, |mb| mb.max(1) << 20),
         mind: from,
+        mixer: match a.flag("mixer") {
+            None => bench::MIXER_DEFAULT,
+            Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(CliError::Usage("--mixer is on or off".into())),
+        },
     };
     let (out, mind) = bench::run(&corpus, &settings)
         .map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))?;

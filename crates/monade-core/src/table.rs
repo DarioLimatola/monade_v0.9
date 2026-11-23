@@ -71,8 +71,9 @@ fn digit(id: u32, level: usize) -> usize {
     ((tag(id) >> (3 * level)) & 7) as usize
 }
 
-/// The mix of a unit whose octal digits are its digits at each depth (see [`digit`]).
-fn tag(id: u32) -> u64 {
+/// The mix of a unit whose octal digits are its digits at each depth (see [`digit`]); the
+/// octal mixer codes a unit along its bits, lowest first ([`Branch`]).
+pub(crate) fn tag(id: u32) -> u64 {
     mix64(u64::from(id) ^ 0xa5a5_5a5a_c3c3_3c3c)
 }
 
@@ -1241,6 +1242,124 @@ impl Table {
     }
 }
 
+/// One context walked down along the bits of a unit's tag, lowest first (the octal mixer,
+/// 0.9.8): the context's units that share the bits read so far. A branched context is walked
+/// by its nodes (the 8 child totals give the counts of every prefix inside a digit), a leaf by
+/// its units. Gathered by [`Table::branch`], read by [`Table::split`], moved by
+/// [`Table::advance`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Branch {
+    part: usize,
+    rec: usize,
+    level: usize,
+    node: bool,
+    n: usize,
+    units: [(u64, u64); WAYS],
+    total: u64,
+    distinct: u64,
+}
+
+impl Branch {
+    /// The total count and the distinct units of the whole context (as gathered).
+    pub fn summary(&self) -> (u64, u64) {
+        (self.total, self.distinct)
+    }
+}
+
+impl Table {
+    /// The context `key` at the root of its walk (None: no context).
+    pub fn branch(&self, key: u64) -> Option<Branch> {
+        let (p, k) = self.part(key);
+        let head = p.slot(k)?;
+        let r = &p.recs[head];
+        let mut b = Branch {
+            part: part_of(k),
+            ..Branch::default()
+        };
+        if is_node(r) {
+            b.node = true;
+            b.rec = head;
+            b.total = (0..8).map(|s| total_at(r, s)).sum();
+            b.distinct = node_distinct(r);
+        } else {
+            Self::load_leaf(&mut b, r);
+            b.total = b.units[..b.n].iter().map(|u| u.1).sum();
+            b.distinct = b.n as u64;
+        }
+        Some(b)
+    }
+
+    fn load_leaf(b: &mut Branch, r: &Rec) {
+        b.node = false;
+        b.n = len(r);
+        for k in 0..b.n {
+            b.units[k] = (tag(id_at(r, k)), count(score_at(r, k)));
+        }
+    }
+
+    /// The counts of the units under the current prefix (`prefix`: the tag bits `0 … j-1`)
+    /// whose bit `j` is 0 and 1, and whether exactly one unit is left (a leaf only).
+    pub fn split(&self, b: &Branch, j: usize, prefix: u64) -> (u64, u64, bool) {
+        let (mut n0, mut n1) = (0u64, 0u64);
+        if b.node {
+            let r = &self.parts[b.part].recs[b.rec];
+            let bit = j - 3 * b.level;
+            let low = (1usize << bit) - 1;
+            let want = (prefix >> (3 * b.level)) as usize & low;
+            for d in (0..8).filter(|d| d & low == want) {
+                if (d >> bit) & 1 == 0 {
+                    n0 += total_at(r, d);
+                } else {
+                    n1 += total_at(r, d);
+                }
+            }
+            return (n0, n1, false);
+        }
+        for &(t, c) in &b.units[..b.n] {
+            if (t >> j) & 1 == 0 {
+                n0 += c;
+            } else {
+                n1 += c;
+            }
+        }
+        (n0, n1, b.n == 1)
+    }
+
+    /// Moves the walk past bit `j` (`prefix`: the tag bits `0 … j`); false when no unit is left.
+    pub fn advance(&self, b: &mut Branch, j: usize, prefix: u64) -> bool {
+        if !b.node {
+            let y = (prefix >> j) & 1;
+            let mut m = 0;
+            for k in 0..b.n {
+                if (b.units[k].0 >> j) & 1 == y {
+                    b.units[m] = b.units[k];
+                    m += 1;
+                }
+            }
+            b.n = m;
+            return m > 0;
+        }
+        if j != 3 * b.level + 2 {
+            return true;
+        }
+        let p = &self.parts[b.part];
+        let d = ((prefix >> (3 * b.level)) & 7) as usize;
+        let Some(c) = p.slot(child(p.recs[b.rec][0], d)) else {
+            b.n = 0;
+            b.node = false;
+            return false;
+        };
+        let r = &p.recs[c];
+        if is_node(r) {
+            b.rec = c;
+            b.level += 1;
+        } else {
+            Self::load_leaf(b, r);
+        }
+        b.node || b.n > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1615,6 +1734,44 @@ mod tests {
                 a.sort_unstable();
                 b.sort_unstable();
                 prop_assert_eq!(a, b);
+            }
+        }
+
+        /// Walking a context bit by bit gives, at every bit, the counts of the reference: every
+        /// unit of the context with the bits read so far, split by the next bit.
+        #[test]
+        fn branch_equals_the_reference(
+            obs in proptest::collection::vec((0u64..4, 0u32..3000), 0..3000),
+            probe in 0u32..3000,
+        ) {
+            // Room enough that no record gives way (then the totals of a node can count links
+            // lost with a child, and the reference below would not see them).
+            let mut t = Table::with_bytes(1 << 23);
+            for &(k, id) in &obs {
+                t.observe(mix64(k), id, NO);
+            }
+            prop_assert_eq!(t.evicted(), 0);
+            for k in 0..4 {
+                let key = mix64(k);
+                let Some(mut b) = t.branch(key) else { continue };
+                let links = t.all_links(key);
+                prop_assert_eq!(b.summary(), (links.iter().map(|l| l.1).sum(), links.len() as u64));
+                let target = tag(probe);
+                let mut alive = true;
+                for j in 0..64 {
+                    let prefix = target & ((1u64 << j) - 1);
+                    let want = crate::oracle::prefix_split(&links, j, prefix);
+                    if !alive {
+                        prop_assert_eq!(want, (0, 0));
+                        break;
+                    }
+                    let (n0, n1, single) = t.split(&b, j, prefix);
+                    prop_assert_eq!((n0, n1), want);
+                    if single {
+                        prop_assert_eq!(links.iter().filter(|l| tag(l.0) & ((1u64 << j) - 1) == prefix).count(), 1);
+                    }
+                    alive = t.advance(&mut b, j, target & ((2u64 << j).wrapping_sub(1)));
+                }
             }
         }
 

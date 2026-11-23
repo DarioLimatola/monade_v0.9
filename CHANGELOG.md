@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.8 — (in progress)
+
+- **Octal mixer (test T4, `mixer.rs`):** instead of escaping from the longest context to the
+  shorter ones, every order 0–8 predicts together. A known unit is coded along the bits of its
+  tag (the octal digits that branch the context trees), 3 binary decisions per digit; sides with
+  no known unit cost nothing; coding stops when the bits identify one known unit (order 0 is a
+  binary trie of the dictionary, derived, not saved). Per decision each order gives its counts
+  through an adaptive map and a direct estimate; two logistic mixers (top order × decision,
+  top order × total) averaged, then an adaptive map. A new unit: one known/new flag mixed the
+  same way, then the spelling. Integers only (12-bit probabilities, Q16 weights, stretch and
+  squash tables); every probability stays in 1–4095 of 4096 (a test sums the probability of
+  every way out exactly to 1). `Mind::set_mixer(bool)` (not saved; the vote stays the core's
+  default, so the golden checks do not change); `bench --mixer on|off`, default **on**. Learned
+  state in a new arena `mixer` (337,080 bytes); minds saved without it are refused.
+  Bulk learning does not teach the mixer (measured: reading the last 4096 / 32768 units of every
+  work one by one gained ≤ 0.007 frozen, 0.001 trained, for much slower training).
+  Hook for later planes: `PLANES` more inputs of the same decisions (grammar rule 7).
+- `mix::log2_q16` reads arguments up to 4096 from a table (same values; the mixer's events).
+- Measured (dev subset, `--memory 1 --held 2 --limit 20`, fingerprint `a7fc95ed9e1e7ced`),
+  mixer off → on: trained 1.787 → **1.638**, frozen 2.052 → 2.058, cold 1.910 → **1.778**
+  (decoded identical); held-out measure 8.6 / 8.3 s → 7.7 / 7.6 s; cold phase 9.9 s both
+  (bounded by the plain-PPM thread); cold encode alone, CPU time: +34 %.
+
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 
 Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint

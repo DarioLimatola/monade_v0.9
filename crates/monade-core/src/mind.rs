@@ -11,7 +11,9 @@
 //!    known context by Hamming distance of its sketch can take its place
 //!    ([`Mind::set_near`]; off by default);
 //! 4. the contexts vote, from the longest to the shortest (escape and exclusion,
-//!    as in PPM, method C); a unit never seen is spelled byte by byte;
+//!    as in PPM, method C); a unit never seen is spelled byte by byte; or, with
+//!    [`Mind::set_mixer`] (0.9.8), every order predicts together, bit by bit
+//!    ([`crate::mixer`]);
 //! 5. the surprise is the code length of what really came, in bits (integers, Q16);
 //! 6. score: the unit that came +1 (up to 254) in every context; the first choice,
 //!    if wrong, −1 in the context that made it; a new link starts low (2);
@@ -38,6 +40,7 @@
 use crate::atom::{input_gates, route, CharClass, Tensor8};
 use crate::coder::{Decoder, Encoder, Fenwick};
 use crate::mix::{cost_q16, fixed_map, mix64, FixedMap};
+use crate::mixer::{Io, Mixer, Probe, Trie};
 use crate::scars::Scars;
 use crate::score::Score;
 use crate::see::See;
@@ -228,6 +231,8 @@ pub struct Mind {
     near_max: u32,
     cumulative: Fenwick,
     see: See,
+    mixer: Mixer,
+    mixed: bool,
 }
 
 /// The table of a new mind made with [`Mind::new`]: 4 MB (tests, small texts).
@@ -315,6 +320,27 @@ impl Mind {
             near_max: NEAR_DEFAULT,
             cumulative: Fenwick::new(),
             see: See::new(),
+            mixer: Mixer::new(),
+            mixed: false,
+        }
+    }
+
+    /// Codes with the octal mixer ([`crate::mixer`], 0.9.8) instead of the vote with escapes.
+    /// Not saved (the mixer's learned state is: arena `mixer`); encoder and decoder must agree.
+    pub fn set_mixer(&mut self, on: bool) {
+        self.mixed = on;
+    }
+
+    /// Whether the octal mixer codes ([`Mind::set_mixer`]).
+    pub fn mixer(&self) -> bool {
+        self.mixed
+    }
+
+    /// The dictionary trie of the mixer: the one kept, or one built now into `own`.
+    fn trie<'a>(&'a self, own: &'a mut Option<Trie>) -> &'a Trie {
+        match self.mixer.trie() {
+            Some(t) => t,
+            None => own.get_or_insert_with(|| Trie::build(&self.counts)),
         }
     }
 
@@ -380,6 +406,8 @@ impl Mind {
         let mut r = Reading::default();
         let mut history = self.history.clone();
         let Vote { mut ex, mut view } = Vote::default();
+        let mut own = None;
+        let mut trace = Vec::new();
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
@@ -387,6 +415,24 @@ impl Mind {
             let chain = self.chain(&history);
             if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
                 r.hits += 1;
+            }
+            if self.mixed {
+                let mut m = Measure(0);
+                trace.clear();
+                let trie = self.trie(&mut own);
+                let io = &mut Io::Put(&mut m);
+                self.mixer
+                    .code(trie, &self.contexts, &chain, id, io, &mut trace);
+                r.cost_q16 += m.0;
+                if id.is_none() {
+                    r.cost_q16 += self.spelling.spell_frozen(unit);
+                    r.novel += 1;
+                }
+                history.push(id.unwrap_or(u32::MAX));
+                if history.len() > MAX_ORDER {
+                    history.remove(0);
+                }
+                continue;
             }
             ex.clear();
             let mut done = false;
@@ -517,6 +563,19 @@ impl Mind {
         if id.is_some() && first.map(|f| f.1) == id {
             r.hits = 1;
         }
+        if self.mixed {
+            let io = &mut Io::Put(sink);
+            if self
+                .mixer
+                .unit(&self.contexts, &self.counts, &chain, id, io)
+                .is_none()
+            {
+                self.spelling.spell(unit, sink);
+                r.novel = 1;
+            }
+            self.learn(&chain, first, unit);
+            return r;
+        }
         let Vote { ex, view } = vote;
         ex.clear();
         let mut found = false;
@@ -567,6 +626,18 @@ impl Mind {
         let corrupt = || MindError("coded text is corrupt".into());
         let chain = self.chain(&self.history);
         let first = self.first_choice(&chain);
+        if self.mixed {
+            let io = &mut Io::Get(dec);
+            let unit = match self
+                .mixer
+                .unit(&self.contexts, &self.counts, &chain, None, io)
+            {
+                Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
+                None => String::from_utf8(self.spelling.unspell(dec)).map_err(|_| corrupt())?,
+            };
+            self.learn(&chain, first, &unit);
+            return Ok(unit);
+        }
         let Vote { ex, view } = vote;
         ex.clear();
         let mut id = None;
@@ -630,22 +701,24 @@ impl Mind {
 
     /// Learning after one unit: dictionary, penalty of a wrong first choice, links, history.
     fn learn(&mut self, chain: &[(i8, u64)], first: Option<(u64, u32)>, unit: &str) {
-        let id = match self.index.get(unit) {
-            Some(&i) => i,
+        let (id, new) = match self.index.get(unit) {
+            Some(&i) => (i, false),
             None => {
                 let i = self.units.len() as u32;
                 self.units.push(unit.to_string());
                 self.counts.push(0);
                 self.cumulative.push(0);
                 self.index.insert(unit.to_string(), i);
-                i
+                (i, true)
             }
         };
-        if self.counts[id as usize] < u32::MAX {
+        let counted = self.counts[id as usize] < u32::MAX;
+        if counted {
             self.counts[id as usize] += 1;
             self.cumulative.add(id as usize, 1);
             self.total += 1;
         }
+        self.mixer.observe(id, new, counted);
         // Decision 2C: no penalty on the counts; each context counts its own errors (table).
         let _ = first;
         let init = self.inherited(id);
@@ -711,7 +784,20 @@ impl Mind {
     }
 
     /// The probability of a known unit after a chain, in Q32 (integers only).
-    fn probability_q32(&self, chain: &[(i8, u64)], id: u32, vote: &mut Vote) -> u64 {
+    fn probability_q32(
+        &self,
+        chain: &[(i8, u64)],
+        id: u32,
+        vote: &mut Vote,
+        mixed: Option<&Trie>,
+    ) -> u64 {
+        if let Some(trie) = mixed {
+            let mut p = Probe(1 << 32);
+            let io = &mut Io::Put(&mut p);
+            self.mixer
+                .code(trie, &self.contexts, chain, Some(id), io, &mut Vec::new());
+            return p.0 as u64;
+        }
         let mut p: u128 = 1 << 32;
         let Vote { ex, view } = vote;
         ex.clear();
@@ -755,10 +841,12 @@ impl Mind {
             }
         }
         let mut vote = Vote::default();
+        let mut own = None;
+        let mixed = self.mixed.then(|| self.trie(&mut own));
         let mut out: Vec<(u64, Candidate)> = ids
             .into_iter()
             .map(|(id, order, c)| {
-                let p = self.probability_q32(&chain, id, &mut vote);
+                let p = self.probability_q32(&chain, id, &mut vote, mixed);
                 (
                     p,
                     Candidate {
@@ -835,7 +923,16 @@ impl Mind {
     /// Reads a text into the mind without measuring it: the same learning as
     /// [`Mind::read`] (the same mind comes out), but the contexts are updated by 8 threads,
     /// one per partition. For large corpora.
+    ///
+    /// The octal mixer learns only by coding, so bulk learning does not teach it (0.9.8:
+    /// reading the last 4096 or 32768 units of every work one by one, for it to learn, was
+    /// measured and gained at most 0.007 bits per character frozen, 0.001 after training, for
+    /// much slower learning). Its dictionary trie follows the dictionary if the mixer is on
+    /// and has one; otherwise it is dropped (rebuilt when needed).
     pub fn learn_bulk(&mut self, text: &str) -> Reading {
+        if !self.mixed {
+            self.mixer.forget();
+        }
         let mut r = Reading::default();
         let mut obs: Vec<(u64, u32, Score)> = Vec::with_capacity(1 << 22);
         let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32, Score)>| {
@@ -862,11 +959,13 @@ impl Mind {
                 self.index.insert(unit, i);
                 i
             });
-            if self.counts[id as usize] < u32::MAX {
+            let counted = self.counts[id as usize] < u32::MAX;
+            if counted {
                 self.counts[id as usize] += 1;
                 self.cumulative.add(id as usize, 1);
                 self.total += 1;
             }
+            self.mixer.observe(id, known.is_none(), counted);
             let top = self.history.len().min(MAX_ORDER);
             let init = self.inherited(id);
             for order in (1..=top).rev() {
@@ -934,8 +1033,8 @@ impl Mind {
     }
 
     /// The names of the arenas, in the order they are written and read.
-    pub const ARENAS: [&'static str; 7] = [
-        "units", "contexts", "near", "spelling", "scars", "state", "see",
+    pub const ARENAS: [&'static str; 8] = [
+        "units", "contexts", "near", "spelling", "scars", "state", "see", "mixer",
     ];
 
     /// Writes one arena (canonical: the same mind gives the same bytes).
@@ -1003,6 +1102,7 @@ impl Mind {
                     w.write_all(&n.to_le_bytes())?;
                 }
             }
+            "mixer" => self.mixer.write(w)?,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown arena")),
         }
         Ok(())
@@ -1094,6 +1194,13 @@ impl Mind {
                     cells.push((e, n));
                 }
                 self.see = See::from_cells(cells).ok_or_else(bad)?;
+            }
+            "mixer" => {
+                if size != Mixer::BYTES {
+                    return Err(bad());
+                }
+                self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
+                rd.left = 0;
             }
             _ => return Err(MindError(format!("unknown arena {name}"))),
         }
@@ -1343,6 +1450,154 @@ mod tests {
             let mut a = Mind::new();
             let (bytes, _) = a.encode(&s);
             prop_assert_eq!(Mind::new().decode(&bytes).unwrap(), s);
+        }
+    }
+
+    /// The events of one coding, for the exact sum below.
+    struct Events(Vec<(u64, u64)>);
+
+    impl Sink for Events {
+        fn wants_low(&self) -> bool {
+            false
+        }
+        fn event(&mut self, _: u64, freq: u64, total: u64) {
+            self.0.push((freq, total));
+        }
+    }
+
+    /// A whole number in base 2^32, lowest limb first (for exact sums of probabilities).
+    fn big_mul(a: &mut Vec<u64>, k: u64) {
+        let mut carry = 0;
+        for x in a.iter_mut() {
+            let v = *x * k + carry;
+            *x = v & 0xffff_ffff;
+            carry = v >> 32;
+        }
+        while carry > 0 {
+            a.push(carry & 0xffff_ffff);
+            carry >>= 32;
+        }
+    }
+
+    fn big_add(a: &mut Vec<u64>, b: &[u64]) {
+        let mut carry = 0;
+        for i in 0..a.len().max(b.len()) {
+            if i == a.len() {
+                a.push(0);
+            }
+            let v = a[i] + b.get(i).copied().unwrap_or(0) + carry;
+            a[i] = v & 0xffff_ffff;
+            carry = v >> 32;
+        }
+        if carry > 0 {
+            a.push(carry);
+        }
+    }
+
+    /// The probability of every way out (a new unit, every known unit) after the history, as
+    /// numerators over 4096^depth: they must sum exactly to 1 (a valid code), each above 0.
+    fn mixer_code_is_complete(m: &Mind) {
+        let chain = m.chain(&m.history);
+        let trie = Trie::build(&m.counts);
+        let mut all = Vec::new();
+        for known in core::iter::once(None).chain((0..m.units.len() as u32).map(Some)) {
+            let mut ev = Events(Vec::new());
+            let io = &mut Io::Put(&mut ev);
+            let got = m
+                .mixer
+                .code(&trie, &m.contexts, &chain, known, io, &mut Vec::new());
+            assert_eq!(got, known);
+            assert!(ev.0.iter().all(|&(f, t)| f > 0 && f < t && t == 4096));
+            all.push(ev.0);
+        }
+        let depth = all.iter().map(Vec::len).max().unwrap_or(0);
+        let mut sum = vec![0u64];
+        for ev in &all {
+            let mut p = vec![1u64];
+            ev.iter().for_each(|&(f, _)| big_mul(&mut p, f));
+            (ev.len()..depth).for_each(|_| big_mul(&mut p, 4096));
+            big_add(&mut sum, &p);
+        }
+        let mut one = vec![1u64];
+        (0..depth).for_each(|_| big_mul(&mut one, 4096));
+        while sum.last() == Some(&0) && sum.len() > 1 {
+            sum.pop();
+        }
+        assert_eq!(sum, one);
+    }
+
+    #[test]
+    fn the_mixer_codes_validly_and_round_trips() {
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let mut a = Mind::new();
+        a.set_mixer(true);
+        let (bytes, r) = a.encode(&text);
+        mixer_code_is_complete(&a);
+        let mut b = Mind::new();
+        b.set_mixer(true);
+        assert_eq!(b.decode(&bytes).unwrap(), text);
+        // The decoder learned exactly as the encoder (the state arena also holds the measures).
+        let (sa, sb) = (a.to_arenas(), b.to_arenas());
+        assert!(sa[..5] == sb[..5] && sa[6..] == sb[6..]);
+        // The real size matches the measured code length; the mixer beats the vote here.
+        let measured = r.cost_q16 >> 16;
+        let real = (bytes.len() as u64 - 16) * 8;
+        assert!(
+            real <= measured + measured / 50 + 64,
+            "{real} vs {measured}"
+        );
+        let mut c = Mind::new();
+        c.set_mixer(true);
+        assert_eq!(r, c.read(&text));
+        assert!(r.cost_q16 < Mind::new().read(&text).cost_q16);
+        // A mind coded with the vote does not decode as a mixer (control).
+        let (plain, _) = Mind::new().encode(&text);
+        let mut d = Mind::new();
+        d.set_mixer(true);
+        assert_ne!(d.decode(&plain).ok(), Some(text));
+    }
+
+    #[test]
+    fn the_mixer_is_saved_and_reads_on_exactly() {
+        let mut a = Mind::new();
+        a.set_mixer(true);
+        a.read(TEXT);
+        let saved: Vec<(String, Vec<u8>)> = a
+            .to_arenas()
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect();
+        let mut back = Mind::from_arenas(&saved).unwrap();
+        back.set_mixer(true);
+        assert_eq!(back.to_arenas(), a.to_arenas());
+        assert_eq!(a.clone().read(TEXT), back.read(TEXT));
+        // Frozen measure and prediction use the mixer and learn nothing.
+        let before = a.to_arenas();
+        let f = a.measure_frozen(TEXT);
+        assert_eq!(a.to_arenas(), before);
+        assert!(f.cost_q16 > 0 && f.novel == 0);
+        let p = a.predict("Nel mezzo del ");
+        assert!(!p.is_empty() && p.windows(2).all(|w| w[0].permille >= w[1].permille));
+        assert!(p.iter().map(|c| c.permille).sum::<u32>() <= 1000);
+        // Bulk learning keeps the same table with the mixer on; its trie follows the dictionary.
+        let mut bulk = a.clone();
+        bulk.learn_bulk(TEXT);
+        a.read(TEXT);
+        assert!(a.to_arenas()[..5] == bulk.to_arenas()[..5]);
+        mixer_code_is_complete(&bulk);
+    }
+
+    proptest! {
+        #[test]
+        fn any_text_round_trips_with_the_mixer(s in "\\PC{0,120}", t in "[a-c ]{0,80}") {
+            let text = format!("{t}{s}{t}");
+            let mut a = Mind::new();
+            a.set_mixer(true);
+            let (bytes, _) = a.encode(&text);
+            let mut b = Mind::new();
+            b.set_mixer(true);
+            prop_assert_eq!(b.decode(&bytes).unwrap(), text);
+            mixer_code_is_complete(&a);
         }
     }
 
