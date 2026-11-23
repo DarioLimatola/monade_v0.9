@@ -60,7 +60,7 @@ impl Ppm {
             };
             let (mut t, mut d, mut c) = (0u64, 0u64, None);
             for &(lid, n) in ctx {
-                if excluded.contains(&lid) {
+                if excluded.binary_search(&lid).is_ok() {
                     continue;
                 }
                 t += u64::from(n);
@@ -78,12 +78,13 @@ impl Ppm {
                 break;
             }
             cost += cost_q16(d, t + d);
-            excluded.extend(
-                ctx.iter()
-                    .map(|&(l, _)| l)
-                    .filter(|l| !excluded.contains(l))
-                    .collect::<Vec<_>>(),
-            );
+            for &(lid, _) in ctx {
+                if excluded.binary_search(&lid).is_err() {
+                    excluded.push(lid);
+                }
+            }
+            excluded.sort_unstable();
+            excluded.dedup();
         }
         if !found {
             let ex: u64 = excluded.iter().map(|&e| self.counts[e as usize]).sum();
@@ -109,9 +110,9 @@ impl Ppm {
         self.total += 1;
         for key in keys {
             let ctx = self.contexts.entry(key).or_default();
-            match ctx.iter_mut().find(|(l, _)| *l == id) {
-                Some((_, n)) => *n = n.saturating_add(1),
-                None => ctx.push((id, 1)),
+            match ctx.binary_search_by_key(&id, |&(lid, _)| lid) {
+                Ok(k) => ctx[k].1 = ctx[k].1.saturating_add(1),
+                Err(k) => ctx.insert(k, (id, 1)),
             }
         }
         self.history.push(id);

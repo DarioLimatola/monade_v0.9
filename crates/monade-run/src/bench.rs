@@ -241,6 +241,7 @@ fn fmt_milli(m: u64) -> String {
 pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let all = works(dir)?;
     let held = if s.unseal { "test" } else { "validation" };
+    eprintln!("bench: allocating training mind ({} MB)", s.memory >> 20);
     let mut mind = Mind::with_memory(s.memory);
     mind.set_near(s.near);
     let mut train = Reading::default();
@@ -248,8 +249,10 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let mut since_sleep = 0u64;
     let mut sleeps = 0u64;
     let start = Instant::now();
-    let mut n_train = 0;
+    let mut n_train = 0u64;
+    let mut last_progress_ms = 0u128;
     let train_works = training(&all);
+    eprintln!("bench: training start");
     for item in prefetch(&train_works) {
         if s.limit.is_some_and(|l| read_bytes >= l) {
             break;
@@ -260,6 +263,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         n_train += 1;
         train.chars += r.chars;
         since_sleep += r.chars;
+        let elapsed_ms = start.elapsed().as_millis();
+        if n_train.is_multiple_of(100) || elapsed_ms >= last_progress_ms + 2000 {
+            eprintln!(
+                "bench: training {n_train} works · {} MB · {} ms",
+                read_bytes >> 20,
+                elapsed_ms
+            );
+            last_progress_ms = elapsed_ms;
+        }
         if let Some(every) = s.sleep_every {
             if since_sleep >= every {
                 mind.sleep();
@@ -270,12 +282,14 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     }
     let evicted = mind.evicted();
     let train_ms = start.elapsed().as_millis();
+    eprintln!("bench: training complete in {} ms", train_ms);
 
     let mut eval = Reading::default();
     let mut frozen = Reading::default();
     let mut eval_bytes = Vec::new();
     let mut n_eval = 0;
     let start = Instant::now();
+    eprintln!("bench: held-out measure start");
     // The frozen benchmark: held-out works in a fixed order, up to a fixed size, and a fingerprint
     // of exactly what was measured (the same fingerprint = the same bytes = comparable numbers).
     let mut held_works: Vec<&Work> = all.iter().filter(|w| split(w.bucket) == held).collect();
@@ -301,14 +315,17 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         eval_bytes.extend_from_slice(text.as_bytes());
     }
     let eval_ms = start.elapsed().as_millis();
+    eprintln!("bench: held-out measure complete in {} ms", eval_ms);
     let fingerprint = print.finalize().to_hex()[..16].to_string();
     // Cold: a new mind writes the held-out works as real bits; another new mind decodes them;
     // the plain PPM measures the same text at the same time, in its own thread.
     let held_text = String::from_utf8_lossy(&eval_bytes).into_owned();
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
     let near = s.near;
-    let (coded, cold, decoded, ppm_q16) = std::thread::scope(|sc| {
-        let ppm = sc.spawn(|| crate::ppm::Ppm::new().read(&held_text));
+    eprintln!("bench: cold PPM and encode/decode start");
+    let cold_start = Instant::now();
+    let (ppm_q16, coded, cold, decoded) = std::thread::scope(|sc| {
+        let ppm_thread = sc.spawn(|| crate::ppm::Ppm::new().read(&held_text));
         let mut cold_mind = Mind::with_memory(cold_bytes);
         cold_mind.set_near(near);
         let (coded, cold) = cold_mind.encode(&held_text);
@@ -319,13 +336,20 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
             .decode(&coded)
             .map(|t| t == held_text)
             .unwrap_or(false);
-        (coded, cold, decoded, ppm.join().unwrap_or(0))
+        let ppm_q16 = ppm_thread.join().unwrap_or(0);
+        (ppm_q16, coded, cold, decoded)
     });
+    eprintln!(
+        "bench: cold PPM and encode/decode complete in {} ms",
+        cold_start.elapsed().as_millis()
+    );
     let cold_real = milli(u128::from(coded.len() as u64) * 8000, eval.chars);
     let ppm = milli((u128::from(ppm_q16) * 1000) >> 16, eval.chars);
+    eprintln!("bench: gzip start");
     let mut gz = GzEncoder::new(Vec::new(), Compression::best());
     gz.write_all(&eval_bytes)?;
     let gz_len = gz.finish()?.len() as u64;
+    eprintln!("bench: gzip complete");
     let gzip = milli(u128::from(gz_len) * 8000, eval.chars);
     let model = eval.milli_bpc();
     let st = mind.stats();
@@ -381,6 +405,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let held_file = std::env::temp_dir().join(format!("monade-held-{}.txt", std::process::id()));
     std::fs::write(&held_file, &eval_bytes)?;
     for name in ["xz -9e", "zstd -19", "PPMd (7-Zip)"] {
+        eprintln!("bench: {} start", name);
         match external(name, &held_file) {
             Some(n) => {
                 let _ = writeln!(

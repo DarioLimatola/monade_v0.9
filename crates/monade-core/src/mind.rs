@@ -801,10 +801,11 @@ impl Mind {
             }
             let id = known.unwrap_or_else(|| {
                 let i = self.units.len() as u32;
-                self.units.push(unit.to_string());
+                let unit = unit.to_string();
+                self.units.push(unit.clone());
                 self.counts.push(0);
                 self.cumulative.push(0);
-                self.index.insert(unit.to_string(), i);
+                self.index.insert(unit, i);
                 i
             });
             if self.counts[id as usize] < u32::MAX {
@@ -812,7 +813,9 @@ impl Mind {
                 self.cumulative.add(id as usize, 1);
                 self.total += 1;
             }
-            for &key in context_keys(&self.history).iter().rev() {
+            let top = self.history.len().min(MAX_ORDER);
+            for order in (1..=top).rev() {
+                let key = context_key(&self.history, order);
                 obs.push((key, id));
             }
             self.remember_near();

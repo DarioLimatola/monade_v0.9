@@ -1,0 +1,221 @@
+# Changelog
+
+## 0.9.7 — 2026-11-23 (bench speed)
+
+The author found `bench --limit 1 --held 1 --memory 1` taking over 30 s and silent until the end.
+
+- **Limits are now exact**: the last training work is cut at `--limit`, the last held-out work at
+  `--held` (at a character boundary). Before, one large work could pass whole and make a
+  "1 MB" bench read tens of MB.
+- **Progress on stderr**: listing, training every 2 s (works, MB, MB/s), held-out, cold and PPM,
+  each external compressor; the report ends with the total time.
+- **`--quick yes`**: no cold mind, no decode, no plain PPM, no xz/zstd/7-Zip (gzip only); the
+  verdict compares the trained mind with gzip.
+- **No temporary allocations** on the learning path: units are cut by an iterator
+  (`units_iter`), context keys go to an array on the stack (`keys_into`), the path and the pinned
+  records of the table live on the stack, `stats` counts scores without a vector per record.
+- Same numbers as 0.9.6 (sample: trained 2.998, cold 3.114, PPM 3.134): only speed changed.
+
+## 0.9.6 — 2026-11-23 (v0.096: step 2b)
+
+The author's sample of the corpus (90 works it/de/en from `C:\monade-data`) showed the 0.9
+engine losing even to gzip on real text: the limit of 64 links per context dropped most followers
+of short contexts ("di ", "the "), and training made it worse. Fixed:
+
+- **Large contexts branch 1:8** (`table`): a full record becomes a node with 8 children chosen by
+  an octal digit of the unit; nodes keep the total of each child, the head the number of distinct
+  units and the strongest one. Finding, counting, coding and decoding a unit take one record per
+  level (up to 8^9 units). Exclusion as in PPM after small contexts; a branched context adds none
+  (still a valid code, proven by the decoder).
+- **The doorkeeper:** a context gets a record the second time it is seen (one bit in a filter of
+  its partition the first time): contexts seen once no longer push out the useful ones.
+- **Atomic save:** a new generation folder (`mind\gen-NNNNNN`) is written whole, then
+  `current.txt` is replaced (one rename) and the old generation removed; an interruption leaves the
+  previous mind whole. A mind of 0.9.0 in the folder itself is read and replaced.
+- **Frozen measure:** `bench` adds the trained mind measured without learning (`monade fro.`).
+- `mind.rs` split: the spelling model and the coding sinks in `spelling.rs`.
+
+Measured (bits per character, lower is better):
+
+| | sample of the author's corpus | smoke corpus (licences) |
+|---|---|---|
+| monade cold, 0.9.0-alpha.2 | 3.783 | 1.279 |
+| **monade cold, 0.9.6** | **3.114** | 1.251 |
+| plain PPM | 3.134 | 1.122 |
+| monade after training, 0.9.0-alpha.2 | 4.018 | 0.495 |
+| **monade after training, 0.9.6** | **2.998** | 0.523 |
+| monade frozen after training, 0.9.6 | 3.402 | — |
+| gzip -9 / xz -9e | 3.264 / 2.924 | 1.782 / 0.993 |
+
+On real text the mind now beats the plain PPM cold, and training helps again. The table format
+changed: a mind saved by 0.9.0 must be learned again.
+
+## 0.9.0-alpha.2 — 2026-11-22 (0.9, step 2: the engine)
+
+Council 23, step 2, and decisions 1, 2C, 3B (`monade-0.9-decisions.md`).
+
+- **Fixed arenas addressed by the context** (new module `table`): the contexts live in a table
+  allocated once (`--memory GB`; 6 by default for `learn` and Specchio, 3 for `bench`), in
+  buckets of 8 records chosen by the key, with the keys in a column of their own (a bucket's 8
+  keys are one cache line). When a bucket is full the weakest record gives way: memory never
+  grows, no more pruning passes. 64 bytes per record (56 + key), against about 100 before.
+- **The linked dimension (decision 1):** a context with 8 links that meets a 9th links to a
+  child record (key derived from the parent's, same partition), up to 8 records = 64 links.
+- **Errors apart (decision 2C):** no −1 on the counts; each context counts the times its
+  strongest link was not what came; sleep prunes a context wrong more often than it was used.
+- **Space-Saving (decision 3B):** past 64 links the weakest gives way and the newcomer enters at
+  its score + 1.
+- **8 threads:** the first octal digit of the key chooses one of 8 partitions; `learn` and
+  `bench` update each partition in its own thread, in text order (`Mind::learn_bulk`): the same
+  mind as one thread (tested on random input). Works are read and decompressed ahead in another
+  thread. Keys of the 8 orders in one pass; the sketch of the nearest context only when it is on.
+- `learn` saves every 2 GB of text (a 6 GB table takes a while to write).
+
+Smoke corpus (same as 0.8; 2-core test machine): training 0.7 → 2.4 MB/s; cold 1.389 → 1.279 bpc
+(real bytes, decoded identical); after training 0.533 → 0.495; plain PPM 1.122.
+
+## 0.9.0-alpha.1 — 2026-11-22 (0.9, step 1: data)
+
+Council 23, step 1, with the data part of the planned 0.8.5. Engine unchanged: the numbers of
+0.8.3 hold; compact contexts come with the fixed arenas of step 2 (the same code).
+
+- **The corpus from the dumps:** `tools corpus build --lang it|de|en|all [--project
+  wikisource|wikipedia]` reads a CirrusSearch dump once (streaming, 64 shards on disk, small
+  memory), groups the pages of a work (root title and chapters), cleans (Unicode NFC, line ends,
+  spaces, control characters), removes what is not text (under 2 000 characters, under 70 %
+  letters), removes exact duplicates across the whole corpus and near duplicates (bottom-16
+  sketch of word 5-grams, 8 shared) before any split. One `.txt.zst` per work, `works.jsonl`
+  (title, Wikidata item, licence), `report.json` (what was removed and why), `card.json`.
+  On the author's data: Italian Wikisource alone is 17 325 works and 1.1 GB of text, against
+  358 works and 32 MB in the crawler's library.
+- The flat export of 0.8.2 (`corpus\it`, `\de`, `\en`) would duplicate the new corpus: it is
+  moved, not deleted, to `corpus-old`; `library export` now writes to `biblioteca-export`.
+- **Wikipedia:** `tools dump get --lang it --project wikipedia` (CC BY-SA, its own folder and card).
+- **PMC Open Access:** `tools pmc get --max-mb 500`: articles with a licence that allows
+  commercial use (CC0, CC BY, CC BY-SA, CC BY-ND) from the public bucket on AWS (PMC Cloud
+  Service, no account), one request at a time, resumable, licence recorded per article.
+  Not yet tried against the live bucket: if its layout differs, the command says what it found.
+- **The mind reads `.txt.zst`** (pure-Rust decoder `ruzstd`, MIT) in `learn` and `bench`.
+- **Frozen benchmark:** `bench` measures at most `--held MB` (default 16) of held-out text in a
+  fixed order and prints its fingerprint: the same fingerprint means the same bytes, so numbers
+  of different versions compare.
+- Memory ceiling by default 4 GB (hash tables may briefly need twice that while growing).
+- Specchio › Library: Build corpus, PMC, Learn; Crawl kept for authors and links.
+- Fixed while testing: shard writers shared one zstd compressor, which mixes frames.
+- Fixed: Specchio › Read file read `.txt.zst` works as raw bytes (16 bpc of noise); now decompressed.
+- Fixed on the author's Italian dump: shards were split with `splitlines()`, which also cuts
+  at U+2028 and other separators left inside JSON strings; now only at line ends.
+
+## 0.8.4 — 2026-11-22
+
+- Crawler: a second guard. A line the screen cannot show (an old code page and "Č")
+  is printed with a replacement character instead of stopping the crawl; the log file
+  keeps it exactly (UTF-8). Test with a cp1252 output.
+
+## 0.8.3 — 2026-11-22
+
+Council 22 (code review of 0.8.2), items 1–3, and a crawler fix.
+
+- **Crawler on Windows:** printing a name such as "Čapek" to a pipe stopped the crawl
+  (`UnicodeEncodeError`, code page cp1252). The tools now always print UTF-8, and
+  `monade-run` starts them with `PYTHONIOENCODING=utf-8`.
+- **Memory ceiling without forgetting everything:** past the ceiling, the weakest
+  contexts (whose strongest link has the lowest score) are removed down to three
+  quarters of it, once; no global sleep, no scar, foundational links kept. Before, a
+  mind at the ceiling slept up to 8 times at every work.
+- **Predict tells the truth:** candidates ordered by their real probability (‰, the
+  full vote with escapes and exclusion); the continuation shows the context order of
+  each unit and a copy indicator (8 = a sequence recalled from what it read).
+- The list of works read is saved with the mind, under one manifest (arena `learned`;
+  a `learned.txt` of 0.8.2 is read and replaced).
+- Specchio: Read file works by pieces of about 1 MB (the other rooms are not kept
+  waiting); the tools folder is found from where the program lives.
+
+## 0.8.2 — 2026-11-22
+
+Council 21 (code review), items 1–5.
+
+- **The measure is proven.** New module `coder`: a 64-bit range coder and a Fenwick
+  tree. `Mind::encode` writes real bits, `Mind::decode` rebuilds the text bit for bit
+  with a new mind that learns exactly as the encoder did (tested on any text). `bench`
+  now reports the cold row from real bytes, decoded back: 1.389 bpc against 1.388
+  measured on the smoke corpus.
+- **Penalty fixed:** a wrong first choice now costs −1 in the context that made it
+  (before: only when the longest context existed).
+- **Learn from the corpus:** `monade-run learn` (and Specchio › Library › Learn) makes
+  the saved mind read the training works, never validation or test; resumable
+  (`mind\learned.txt`), saved every 256 MB. Training order mixed by hash (languages
+  and authors interleaved), in `bench` too.
+- **Memory:** a ceiling (`--memory GB`, default 8): above it the mind sleeps.
+  Arenas are streamed to and from disk (no copy of the whole mind in memory); every
+  page is checked while reading; arena names in the manifest are validated.
+- **The Skeptic's baseline:** `bench` adds a plain PPM (same units and contexts,
+  counts only, no limit of 8, no score, no sleep), cold.
+- **Specchio:** room Library (status, crawl, export, learn), background jobs with a
+  job bar and Stop, Read file accepts quoted paths ("Copy as path"), predict length,
+  bench options; answers only when the `Host` is this computer (DNS rebinding).
+
+Smoke measurement (same corpus as 0.8.0; validation 1.66 M characters):
+
+| | after training | cold |
+|---|---|---|
+| monade 0.8.2 (8 links, penalty) | 0.533 | 1.389 |
+| experiment: 32 links per context | 0.486 | 1.249 |
+| experiment: no penalty | 0.505 | 1.375 |
+| plain PPM (baseline) | — | 1.125 |
+| gzip -9 / xz -9e | — | 1.672 / 0.995 |
+
+The Skeptic was right on this corpus: the plain PPM beats the mind cold. The limit of
+8 links per context costs about 0.14 bpc and the penalty about 0.01–0.03; the rest of
+the gap comes from scores (saturation, halving, new links at 2). These are decisions
+for the author (1:8 and the penalty are in structure v8): see council 21.
+
+## 0.8.1 — 2026-11-22
+
+- Specchio is back, rewritten for the mind of 0.8: `monade-run specchio` (or double
+  click `Specchio.cmd`) opens one page on this computer only, with six rooms: Mind
+  (stats, sleep), Read (a file or a pasted text), Predict (8 candidates and the
+  continuation), Bench (in the background), Checks, Foundations.
+- `bench` without `--corpus` uses `<data>\corpus` (`MONADE_DATA`, else `D:\monade-data`
+  or `C:\monade-data`); a missing, empty or too small corpus is explained in words.
+- `monade-tools library export`: every work of the crawler's library as one `.txt`
+  (`<data>\corpus\<lang>\<work_id>.txt`), the corpus of `bench`.
+
+## 0.8.0 — 2026-11-21
+
+New repository, structure v8 (`docs/design/structure-v8.md`). The foundations of
+0.6.5 are copied unchanged: point 0, the specifications, the seed
+`0x4d4f4e4144450001` (locked), hash version 1, the golden fingerprints, the 16
+foundation checks.
+
+- `atom`: the atom (recursion 0), the synapse: `000 | logic (AND OR XOR NOT) |
+  quantity 0–7`; the tensor of 8 atoms, one step 8 bits → 8 bits; the input gates.
+- `vector`: the word (recursion 1) is polymorphic by its first 3 bits (void, 8 atoms,
+  dimensional vector). The vector: 24-bit address (8 octal digits, `d0` = recursion),
+  function byte, u32 value. Reserved zone `d1 = d2 = 0`, chosen by `d3`: 0 input,
+  1 Logos, 2 links, 3 abstraction, 4 memory, 5 scores, 6 order, 7 the author. Links
+  (start, arrival, quantity). Golden vectors in `docs/spec/bits-v1.md`.
+- `score`: 255 foundational (only the author), 2–254 strength, 1 to delete, 0 deleted.
+- `scars`: deletions remembered in a two-generation Bloom filter.
+- `mix`: a fixed hasher (same tables on every machine); `log2` in Q16, integers only.
+- `mind`: the reading cycle. Units (letters and digits, ≤ 8 characters; any other
+  character alone); contexts of the last 8 units bound by permutation and XOR, every
+  order 8…1, then the dictionary, then spelling byte by byte (PPM, escape method C,
+  exclusion); 8 links per context; score +1 / −1, new links start at 2; sleep −1,
+  deletion leaves a scar; the nearest context by Hamming distance of a majority
+  sketch, as a setting (`--near`, off by default); arenas of 64-byte records.
+- `monade-run`: new commands `read`, `predict`, `sleep`, `stats`, `bench`; the mind on
+  disk: one file per arena, a manifest with BLAKE3 per 4 KiB page, written beside and
+  renamed (no half-written mind). Two new checks: `structure.golden`,
+  `mind.determinism` (18 in all).
+- Removed from 0.6.5 (the stars, the HR relation, Specchio, the HTML report):
+  they belong to the old structure.
+
+Smoke measurement (not the pre-registered run; corpus: 1 042 licence texts from a
+Linux system, 24 MB, English, very repetitive): validation 1.66 M characters —
+monade 0.544 bpc after training, monade cold 1.382, gzip -9 1.672, xz -9e 0.995.
+The same corpus showed (sleep every 2 M characters, nearest context at distance 20):
+order 8 better than 6 and 3 (0.817 / 0.944 / 1.428); that sleep costs bits (order 8
+without sleep: 0.559); the nearest context costs bits (without sleep: 0.559 at
+distance 20, 0.550 at 14, 0.545 at 8, 0.544 off).
+Hence `--near` off and no sleep by default until the pre-registered run.
