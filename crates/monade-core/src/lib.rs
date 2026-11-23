@@ -24,6 +24,12 @@
 //! - [`mind`]: the reading cycle: contexts, prediction, surprise, score, sleep.
 //! - [`coder`]: the range coder that proves the code length; a Fenwick tree.
 //!
+//! New in 0.9:
+//!
+//! - [`table`]: the fixed table of contexts: buckets of 8, 1:8 trees, the doorkeeper, 8 partitions.
+//! - [`spelling`]: the spelling of units never seen; the sinks of the coding events.
+//! - [`see`]: secondary escape estimation, the escape learned per class of context (0.9.7).
+//!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
 #![forbid(unsafe_code)]

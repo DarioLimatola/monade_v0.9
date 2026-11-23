@@ -39,7 +39,11 @@ held-out, fingerprint `a7fc95ed9e1e7ced`; bits per character, lower is better):
 | xz -9e | 2.034 | 2.034 |
 
 Cold monade now beats plain PPM. Time of the held-out measure: about 4 s → 15 s (exclusion);
-training speed unchanged. The figures on the author's reference run are to be recorded.
+training speed unchanged.
+
+On the author's reference run (fingerprint `a850a0d8ed79813f`): trained 1.831 bpc (0.9.6:
+1.941), frozen 1.997 (2.104), cold 2.030 (2.134); plain PPM 2.063, gzip 2.735, xz 2.150,
+zstd 2.181, PPMd 1.877. Trained, the mind beats PPMd. Held-out measure about 3 s → 29 s.
 
 ## 0.9.6 — 2026-11-23 (v0.096: step 2b)
 
