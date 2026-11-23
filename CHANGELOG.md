@@ -28,6 +28,18 @@
   are printed (training, held-out); the joined held-out text is documented.
 - **bench, memory line:** table of the trained mind, cold minds, peak RSS (Linux `VmHWM`;
   "not measured" elsewhere).
+- **Word signatures, plane 3 at recursion 2 (T6)** (`signature.rs`, `monade-run words`): every
+  unit of the dictionary (the K most frequent, default 65,536) gets a learned 512-bit signature
+  by random indexing: the GEN index vectors (name `unit.` + unit) of the neighbours within ±4
+  units, turned by their relative position, are added to 512 `i16` counters (halved every
+  16,384 adds, never saturated); the signature is their sign. Integers only; oracle and property
+  tests. `words` prints the 8 nearest words (Hamming), measures T6 against `prereg/t6-pairs.txt`
+  and saves the signatures as text. On `ref-0.9.6` (80 training works, 28 MB): 16 s, 187 MB.
+  **T6 (a) passed**: within-language precision@8 27,777 ppm against a random baseline of 1,102
+  (25.1×; hit@8 68 of 306 queries; en 20.7×, it 23.3×, de 67.8×). **(b) translations, the
+  expected-negative control: 0 of 66** (monolingual signatures with independent index vectors do
+  not align across languages). Explored: window 1/2/8, bag of neighbours, all units / words only,
+  K 8,192, centering — none better than the pre-registered setting (`prereg/v0.9.8.md`).
 
 ## 0.9.7 — 2026-11-23 (v0.097: compression track)
 

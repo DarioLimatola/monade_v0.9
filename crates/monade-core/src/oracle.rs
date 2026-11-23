@@ -230,6 +230,124 @@ pub fn state_hash(words: &[Word]) -> u64 {
     h
 }
 
+/// The 512 bits of a block, bit `i` = bit `i mod 64` of word `i / 64`.
+fn block_bits(b: &crate::word::Block) -> [bool; 512] {
+    let mut out = [false; 512];
+    for (i, w) in b.0.iter().enumerate() {
+        out[i * 64..i * 64 + 64].copy_from_slice(&to_bools(*w));
+    }
+    out
+}
+
+/// The block of 512 bits.
+fn bits_block(bits: &[bool; 512]) -> crate::word::Block {
+    let mut b = crate::word::Block::ZERO;
+    for (i, w) in b.0.iter_mut().enumerate() {
+        let mut part = [false; 64];
+        part.copy_from_slice(&bits[i * 64..i * 64 + 64]);
+        *w = from_bools(part);
+    }
+    b
+}
+
+/// A block turned left by `r` bits, bit by bit: bit `i` goes to `(i + r) mod 512`.
+pub fn rotate_block(b: &crate::word::Block, r: u32) -> crate::word::Block {
+    let x = block_bits(b);
+    let mut out = [false; 512];
+    for (i, bit) in x.iter().enumerate() {
+        out[(i + r as usize) % 512] = *bit;
+    }
+    bits_block(&out)
+}
+
+/// Signatures learned from texts (streams of ids; ids `>= index.len()` are outside the
+/// dictionary), bit by bit with wide counters: for each pair (unit, neighbour at position
+/// `p`), +1 or −1 per bit of the neighbour's index turned by `p` (or not turned); after
+/// `halve_after` adds a unit's counters and adds are halved toward 0; the bit is the sign
+/// (or, centered, `c·T > m·G`).
+pub fn signatures(
+    texts: &[&[Option<u32>]],
+    index: &[crate::word::Block],
+    window: u8,
+    positions: bool,
+    center: bool,
+    halve_after: u16,
+) -> Vec<crate::word::Block> {
+    let n = index.len();
+    let mut c = vec![[0i64; 512]; n];
+    let mut since = vec![0u64; n];
+    let mut mass = vec![0i64; n];
+    let mut g = [0i64; 512];
+    let mut total = 0i64;
+    let known = |x: Option<u32>| x.filter(|v| (*v as usize) < n).map(|v| v as usize);
+    for ids in texts {
+        for i in 0..ids.len() {
+            let Some(t) = known(ids[i]) else { continue };
+            for j in 0..ids.len() {
+                let p = j as i64 - i as i64;
+                if p == 0 || p.abs() > i64::from(window) {
+                    continue;
+                }
+                let Some(nb) = known(ids[j]) else { continue };
+                if since[t] == u64::from(halve_after) {
+                    for x in c[t].iter_mut() {
+                        *x /= 2;
+                    }
+                    mass[t] /= 2;
+                    since[t] = 0;
+                }
+                since[t] += 1;
+                mass[t] += 1;
+                total += 1;
+                let r = if positions {
+                    p.rem_euclid(512) as u32
+                } else {
+                    0
+                };
+                let v = block_bits(&rotate_block(&index[nb], r));
+                for k in 0..512 {
+                    let d = if v[k] { 1 } else { -1 };
+                    c[t][k] += d;
+                    g[k] += d;
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|t| {
+            let mut out = [false; 512];
+            for k in 0..512 {
+                out[k] = if center {
+                    i128::from(c[t][k]) * i128::from(total) > i128::from(mass[t]) * i128::from(g[k])
+                } else {
+                    c[t][k] > 0
+                };
+            }
+            bits_block(&out)
+        })
+        .collect()
+}
+
+/// The `n` candidates nearest to `query` by a full sort on (distance, id), `skip` left out.
+pub fn nearest(
+    sigs: &[crate::word::Block],
+    query: &crate::word::Block,
+    candidates: &[u32],
+    n: usize,
+    skip: Option<u32>,
+) -> Vec<(u32, u64)> {
+    let mut all: Vec<(u64, u32)> = Vec::new();
+    for &c in candidates {
+        if Some(c) == skip || c as usize >= sigs.len() {
+            continue;
+        }
+        let d = hamming(&sigs[c as usize].0, &query.0);
+        all.push((d, c));
+    }
+    all.sort();
+    all.into_iter().take(n).map(|(d, c)| (c, d)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
