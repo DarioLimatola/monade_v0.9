@@ -213,10 +213,13 @@ fn load_gen(dir: &Path) -> Result<Mind, MindStoreError> {
     let entries = manifest(dir)?;
     let mut mind = Mind::new();
     for name in Mind::ARENAS {
-        let e = entries
-            .iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| MindStoreError::Invalid(format!("arena {name} missing")))?;
+        let e = entries.iter().find(|e| e.name == name).ok_or_else(|| {
+            MindStoreError::Invalid(format!(
+                "arena {name} missing: this mind was saved by an older Monade (v{} needs it); \
+                     rename its folder (for example mind-old) and learn again",
+                env!("CARGO_PKG_VERSION")
+            ))
+        })?;
         let p = dir.join(format!("{name}.arena"));
         let f = File::open(&p).map_err(io_err(&p))?;
         let real = f.metadata().map_err(io_err(&p))?.len();

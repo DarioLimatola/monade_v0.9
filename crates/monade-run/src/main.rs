@@ -382,6 +382,36 @@ fn set_spec(a: &Args, today: &str) -> Result<String, CliError> {
     Ok(format!("specifications: {key} = {value} (v{version})\n"))
 }
 
+/// Self-test, ring 1 (0.9.7): the checks run before every `learn` and `bench`, in
+/// milliseconds; if one fails the command does not start (a broken kernel must not learn
+/// or measure). Nothing is saved in `runs`.
+fn self_test(a: &Args) -> Result<(), CliError> {
+    let outcomes = check::all(&a.dir());
+    let failed: Vec<&check::Outcome> = outcomes.iter().filter(|o| !o.passed).collect();
+    let ms = outcomes.iter().map(|o| o.micros).sum::<u64>() / 1000;
+    if failed.is_empty() {
+        eprintln!(
+            "self-test: {} of {} passed in {ms} ms",
+            outcomes.len(),
+            outcomes.len()
+        );
+        return Ok(());
+    }
+    let mut out = format!(
+        "self-test failed: {} of {} checks; nothing was run\n",
+        failed.len(),
+        outcomes.len()
+    );
+    for o in failed {
+        let _ = writeln!(
+            out,
+            "FAIL  {:<24} {}\n      expected: {}",
+            o.id, o.result, o.expected
+        );
+    }
+    Err(CliError::ChecksFailed(out))
+}
+
 fn check_command(a: &Args, now: &str) -> Result<String, CliError> {
     let outcomes = check::all(&a.dir());
     let (os, arch, cpu, threads) = runs::machine();
@@ -561,6 +591,7 @@ fn corpus(a: &Args) -> PathBuf {
 }
 
 fn learn_command(a: &Args) -> Result<String, CliError> {
+    self_test(a)?;
     let dir = mind_dir(a);
     let mind = std::sync::Mutex::new(mindstore::load(&dir)?);
     let s = learn::Settings {
@@ -588,6 +619,7 @@ fn specchio_command(a: &Args) -> Result<String, CliError> {
 }
 
 fn bench_command(a: &Args) -> Result<String, CliError> {
+    self_test(a)?;
     let corpus = corpus(a);
     bench::ready(&corpus).map_err(CliError::Tool)?;
     let unseal = match a.flag("unseal") {

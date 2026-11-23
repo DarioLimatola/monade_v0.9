@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.9.7 — 2026-11-23 (v0.097: compression track, part 1)
+
+Council 24. A fixed reference run was recorded on the author's PC (0.9.6, held-out fingerprint
+`a850a0d8ed79813f`, see `prereg\v0.9.7.md`): trained 1.941 bpc, cold 2.134, plain PPM 2.063,
+xz 2.150, **PPMd 1.877**. The prediction engine lost bits to plain PPM; measured with a harness
+of PPM variants on the same held-out bytes, the causes were: exclusion only at leaves (+0.061),
+the doorkeeper (+0.017), halving at score 254 (+0.032). Changes:
+
+- **Exclusion up to 256 units** (`mind::EXCLUDE_MAX`): after an escape, the units of a context
+  of up to 256 units are excluded, branched or not. Larger contexts exclude nothing (measured:
+  little gain, much time). The excluded list is sorted; a branched context with exclusions is
+  counted by visiting its units when they are few, by looking the excluded up when they are many
+  (encoder and decoder choose alike).
+- **SEE, secondary escape estimation** (`see.rs`): the escape weight is learned per class of
+  context (order, distinct units, total in powers of two), starting from method C. Saved in a new
+  arena `see`.
+- **Information inheritance:** the first link of a new context starts from the order-0
+  probability of its unit, with the initial frequency of PPMd (D. Shkarin). Read and bulk
+  learning compute it at the same moment: they still give the same mind.
+- **Self-test, ring 1:** the 18 checks run before every `learn` and `bench` (about 0.1 s); if one
+  fails, nothing runs.
+- A mind saved by 0.9.6 (no arena `see`) is refused with a clear message: rename its folder and
+  learn again.
+- Measured and not kept: admitting contexts at once while their bucket has room (the doorkeeper
+  only under pressure) — cold better by 0.007, trained worse by 0.017 (the table fills with
+  one-off contexts).
+
+Measured on the developer's subset of the reference corpus (100 works, 20 MB training, 2 MB
+held-out, fingerprint `a7fc95ed9e1e7ced`; bits per character, lower is better):
+
+| | 0.9.6 | 0.9.7 |
+|---|---|---|
+| monade after training | 1.898 | **1.787** |
+| monade frozen | 2.146 | 2.052 |
+| monade cold (decoded identical) | 2.014 | **1.910** |
+| plain PPM | 1.934 | 1.934 |
+| xz -9e | 2.034 | 2.034 |
+
+Cold monade now beats plain PPM. Time of the held-out measure: about 4 s → 15 s (exclusion);
+training speed unchanged. The figures on the author's reference run are to be recorded.
+
 ## 0.9.6 — 2026-11-23 (v0.096: step 2b)
 
 The author's sample of the corpus (90 works it/de/en from `C:\monade-data`) showed the 0.9

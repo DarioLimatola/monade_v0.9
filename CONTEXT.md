@@ -185,6 +185,11 @@ cargo run --release -p monade-run -- bench --corpus D:\monade-data\corpus
 
 ## Sessions
 
+- 2026-11-23 — 0.9.7 (v0.097): council 24 (constitution, grammar of 8 recursive rules, Logos
+  rules, plan in `prereg/v0.9.7.md`). Reference run fixed on the author's PC. Exclusion up to 256
+  units, SEE, information inheritance, self-test ring 1. Cold monade beats plain PPM. Sleep
+  measured harmful (T10): to fix next. The toolchain may be overridden with
+  `RUSTUP_TOOLCHAIN=stable` where 1.97.0 cannot be downloaded.
 - 2026-11-23 — 0.9.6 (v0.096): step 2b (1:8 trees, doorkeeper, atomic save, frozen measure).
   On a sample of the real corpus monade cold 3.114 bpc beats plain PPM 3.134. Decided for 0.10:
   executable concepts; the head of a structure is implicit in its address (option C).

@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "monade-core"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "blake3",
  "proptest",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "monade-run"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "blake3",
  "flate2",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.9.6"
+version = "0.9.7"
 
 [[package]]
 name = "zlib-rs"
