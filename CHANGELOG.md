@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.9.8 — (in progress)
+## 0.9.8 — 2026-11-23 (v0.098: honest measures, consistent core, octal mixer, word signatures)
+
+External code review (findings F-01 … F-16) and council 26. Summary on the developer subset
+(fingerprint `a7fc95ed9e1e7ced`, 20 MB training, bits per character):
+
+| | 0.9.7 | 0.9.8, vote | 0.9.8, mixer (default in bench) |
+|---|---|---|---|
+| frozen-global (new, honest: one untouched trained mind) | — (old "frozen" 2.052) | 2.264 | **2.107** |
+| prequential (was "monade") | 1.787 | 1.784 | **1.639** |
+| cold (decoded identical) | 1.910 | 1.910 | **1.778** |
+| PPMd cold / PPMd conditional (same training) | 1.748 / — | 1.748 / 1.719 | 1.748 / 1.719 |
+
+With the mixer the mind, trained, beats PPMd given the same training text (1.639 vs 1.719);
+cold it is near PPMd (1.778 vs 1.748). Minds saved by 0.9.7 are refused (new arena `mixer`,
+new bits in `contexts`): rename the folder and learn again.
+
 
 - **Lost checkpoints are hard errors (F-03):** a `current.txt` that is malformed or names a
   missing generation, a generation without its manifest, an arena missing, of the wrong size or

@@ -222,6 +222,12 @@ Where 1.97.0 cannot be downloaded: `$env:RUSTUP_TOOLCHAIN = "stable"`.
 
 ## Sessions
 
+- 2026-11-23 — 0.9.8 (v0.098): external review and council 26. Frozen-global measure and
+  conditional baselines (F-01, F-07, F-09); lost checkpoints are hard errors (F-03); eviction
+  takes subtrees, exact totals, exclusion as a set (F-04, F-05: a real decoding bug fixed);
+  bulk = read except SEE (F-02, documented); octal mixer in the core (T4, default in bench);
+  word signatures of plane 3 (T6: 25× random within languages; translations 0, expected);
+  docs/design/addresses-and-planes.md. Five parallel workstreams in git worktrees.
 - 2026-11-23 — 0.9.7 (v0.097): council 24 (constitution, grammar of 8 recursive rules, Logos
   rules, plan in `prereg/v0.9.7.md`). Reference run fixed on the author's PC. Exclusion up to 256
   units, SEE, information inheritance, self-test ring 1. Cold monade beats plain PPM. Sleep
