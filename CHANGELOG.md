@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.9.11 — unreleased (memory plan, clean save)
+
+0.9.9 (`tools/t11.ps1`, reference run and learn curve) had no entry; 0.9.10 is skipped.
+
+- **bench `--save` saves the trained mind, not the measured one (P0).** The prequential measure
+  makes the mind read the held-out works; `--save` saved the mind after it, so a saved mind had
+  learned validation (or test) text. Now the mind is saved right after training, before any
+  held-out work is read, with the list of the works it learned (arena `learned`, as `learn`
+  does). `--save` with `--mind` or `--census` with `--mind` is refused. Test: the saved mind's
+  arenas equal those of a mind trained alone on the same works; the list has every training work
+  and no held-out one. **Minds saved by `bench --save` before 0.9.11 hold held-out text: do not
+  measure them with `bench --mind`** (their `learned` list is empty: that is how to tell them).
+- **bench `--census yes` (memory plan, phase 0):** after training, where the table goes
+  (records, in use, contexts, nodes, leaves by number of links, share of leaf slots used) and,
+  per order 1–8 along the training text, the positions with a record, the distinct contexts and
+  those whose first guess is their parent's (candidates for pruning as redundant). Not saved;
+  does not change the measures.
+- **bench `--memory-mb MB`:** the table in megabytes, for the curve of bits per character
+  against memory (`--memory GB` starts at 1 GB).
+- **`tools/memory.ps1`:** the small profile (training 18 MB + held-out 2 MB, the held-out works
+  of `t11.ps1`): bench at 64, 256 and 1024 MB, the census at 1024 MB.
+- **Compact dictionary (`dict.rs`, memory plan phase 1):** the units in one byte arena with the
+  end of each as `u32` and an open-addressing index of `u32` ids (the unit's fixed handle)
+  compared in the arena: about 2 × length + 10 bytes per unit instead of 2 × length + 110 (two
+  copies of a `String` and a map entry). Oracle property test. The arena `units` on disk is
+  unchanged: minds of 0.9.8 still load; predictions and coding are identical (golden checks
+  unchanged). `memory_bytes` counts the dictionary as it is.
+- **Records of 56 bytes instead of 64 (memory plan, step A of `docs/design/record-48.md`):**
+  every record held its key twice (the column of keys and its first word). The key is now read
+  from the column only: `Rec = [u64; 6]`, `RECORD_BYTES = 56`; at equal bytes the table holds
+  8/7 the records (+14 %). Same keys, parent links, eviction and codes. The arena `contexts` on
+  disk is unchanged (each record still written as its key, then its words): minds of 0.9.8 load,
+  with a table of 7/8 the bytes. The same `--memory` now holds more contexts, so measures at equal
+  `--memory` are not equal to 0.9.8's: compare them on the curve of `tools/memory.ps1`.
+
 ## 0.9.8 — 2026-11-23 (v0.098: honest measures, consistent core, octal mixer, word signatures)
 
 External code review (findings F-01 … F-16) and council 26. Summary on the developer subset

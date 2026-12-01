@@ -262,6 +262,14 @@ pub struct Settings {
     /// Code with the octal mixer (0.9.8, T4) instead of the vote with escapes: the trained,
     /// frozen and cold minds alike.
     pub mixer: bool,
+    /// Save the trained mind in this folder, with the list of the works it learned, right after
+    /// training and before any held-out work is read (0.9.11, P0: the mind saved is the mind
+    /// measured frozen, never one that read validation or test text). Not with `mind`.
+    pub save: Option<PathBuf>,
+    /// Print the census of the trained mind (0.9.11, phase 0 of the memory plan): the table's
+    /// records, nodes and leaves by links; per order, the contexts along the training text that
+    /// have a record and those whose first guess is their parent's. Training only.
+    pub census: bool,
 }
 
 /// The table of the saved mind (`learn`, Specchio): 6 GB, fixed (16 GB of RAM leave room
@@ -478,8 +486,69 @@ fn fmt_milli(m: u64) -> String {
     format!("{}.{:03}", m / 1000, m % 1000)
 }
 
-/// Runs a bench; returns the report and the mind.
-pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
+/// The census of a trained mind along the works it learned (0.9.11, phase 0 of the memory
+/// plan): where the bytes of the table go, and how many contexts of each order the training text
+/// left, with those that guess first as their parent does.
+fn census_report(mind: &Mind, learned: &[&Work]) -> std::io::Result<String> {
+    use monade_core::mind::{OrderCensus, MAX_ORDER};
+    let sh = mind.table_shape();
+    let mut out = String::new();
+    let pct = |a: u64, b: u64| (a * 1000).checked_div(b).unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "census      table {} records · in use {} ({}‰) · contexts {} · nodes {} ({}‰ of use)",
+        sh.records,
+        sh.used,
+        pct(sh.used, sh.records),
+        sh.heads,
+        sh.nodes,
+        pct(sh.nodes, sh.used)
+    );
+    let leaves: u64 = sh.leaf_len.iter().sum();
+    let links: u64 = sh
+        .leaf_len
+        .iter()
+        .enumerate()
+        .map(|(k, n)| k as u64 * n)
+        .sum();
+    let _ = writeln!(
+        out,
+        "census      leaves by links 0…8: {:?} · slots used {}‰",
+        sh.leaf_len,
+        pct(links, leaves * 8)
+    );
+    let mut c = [OrderCensus::default(); MAX_ORDER];
+    let mut seen: [monade_core::mix::FixedMap<u64, ()>; MAX_ORDER] = Default::default();
+    for w in learned {
+        mind.census(&read_text(&w.path)?, &mut c, &mut seen);
+    }
+    let total: u64 = c.iter().map(|o| o.distinct).sum();
+    let _ = writeln!(
+        out,
+        "census      order: positions · with a record ‰ · distinct contexts (‰ of all) · same first guess as the parent ‰"
+    );
+    for (k, o) in c.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "census      {}: {} · {}‰ · {} ({}‰) · {}‰",
+            k + 1,
+            o.positions,
+            pct(o.present, o.positions),
+            o.distinct,
+            pct(o.distinct, total),
+            pct(o.same_best, o.distinct)
+        );
+    }
+    Ok(out)
+}
+
+/// Runs a bench; returns the report.
+pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
+    if s.mind.is_some() && s.save.is_some() {
+        return Err(std::io::Error::other(
+            "save does not go with mind (bench never saves a loaded mind)",
+        ));
+    }
     let all = works(dir)?;
     let held = if s.unseal { "test" } else { "validation" };
     let (mut mind, train_works) = match &s.mind {
@@ -562,6 +631,30 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
     let evicted = mind.evicted();
     let train_ms = start.elapsed().as_millis();
     eprintln!("bench: training complete in {} ms", train_ms);
+    // Saved now, before the held-out works: the prequential measure below makes the mind read
+    // them (0.9.11, P0: before, the mind was saved after it and kept the validation text).
+    if let Some(dir) = &s.save {
+        let mut list = String::new();
+        for w in &learned {
+            list.push_str(&w.id);
+            list.push('\n');
+        }
+        crate::mindstore::save_with(dir, &mind, list.as_bytes())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        eprintln!(
+            "bench: trained mind saved in {} ({} works learned)",
+            dir.display(),
+            learned.len()
+        );
+    }
+
+    // The census, before any held-out work is read (the training text only).
+    let census = if s.census && s.mind.is_none() {
+        eprintln!("bench: census start");
+        Some(census_report(&mind, &learned)?)
+    } else {
+        None
+    };
 
     // The frozen benchmark: held-out works in a fixed order, up to a fixed size, and a fingerprint
     // of exactly what was measured (the same fingerprint = the same bytes = comparable numbers).
@@ -696,6 +789,9 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
             "peak RSS {mb} MB (VmHWM)"
         ))
     );
+    if let Some(c) = &census {
+        out.push_str(c);
+    }
     let _ = writeln!(out, "\nbits per character on {held} (lower is better)");
     let mut row = |name: &str, value: String, note: &str| {
         let _ = writeln!(out, "  {name:<20} {value}{note}");
@@ -800,7 +896,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<(String, Mind)> {
         "\nmind: {} units · {} contexts · {} links · {} scars",
         st.units, st.contexts, st.links, st.scars
     );
-    Ok((out, mind))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -882,6 +978,8 @@ mod tests {
             held: HELD_DEFAULT,
             mind,
             mixer: true,
+            save: None,
+            census: false,
         };
         let saved = d.join("mind");
         // No mind there: an error, not a new mind.
@@ -890,7 +988,7 @@ mod tests {
         m.learn_bulk(&line.repeat(20));
         crate::mindstore::save(&saved, &m).unwrap();
         let before = crate::mindstore::current(&saved);
-        let (out, _) = run(&corpus, &s(Some(saved.clone()))).unwrap();
+        let out = run(&corpus, &s(Some(saved.clone()))).unwrap();
         assert!(out.contains("training    none, mind from"), "{out}");
         assert!(out.contains("training not read, validation 0"), "{out}");
         assert!(
@@ -899,7 +997,7 @@ mod tests {
         );
         assert!(out.contains("decoded identical"), "{out}");
         // The same held-out works as a bench that trains: the same fingerprint.
-        let (trained, _) = run(&corpus, &s(None)).unwrap();
+        let trained = run(&corpus, &s(None)).unwrap();
         let print = |o: &str| {
             o.split("fingerprint ")
                 .nth(1)
@@ -909,6 +1007,70 @@ mod tests {
         assert_eq!(print(&out), print(&trained));
         // The loaded mind is never saved back.
         assert_eq!(crate::mindstore::current(&saved), before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// P0 (0.9.11): `save` keeps the mind as training left it, before any held-out work is
+    /// read, with the list of exactly the training works it learned.
+    #[test]
+    fn bench_saves_the_mind_before_the_held_out_works() {
+        let d = std::env::temp_dir().join(format!("monade-bench-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let corpus = d.join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        for i in 0..40 {
+            let text = format!("Opera {i}: nel mezzo del cammin di nostra vita, parola{i}.\n");
+            std::fs::write(corpus.join(format!("it-Q{i}.txt")), text.repeat(3)).unwrap();
+        }
+        let saved = d.join("mind");
+        let s = Settings {
+            unseal: false,
+            sleep_every: None,
+            limit: None,
+            near: 0,
+            memory: 64 << 20,
+            held: HELD_DEFAULT,
+            mind: None,
+            mixer: true,
+            save: Some(saved.clone()),
+            census: true,
+        };
+        let out = run(&corpus, &s).unwrap();
+        assert!(out.contains("census      8: "), "{out}");
+        // The mind a training alone makes, work by work in the bench's order.
+        let all = works(&corpus).unwrap();
+        let train = training(&all);
+        let mut alone = Mind::with_memory(64 << 20);
+        alone.set_mixer(true);
+        for w in &train {
+            alone.learn_bulk(&read_text(&w.path).unwrap());
+        }
+        let loaded = crate::mindstore::load(&saved).unwrap();
+        for name in Mind::ARENAS {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            loaded.write_arena(name, &mut a).unwrap();
+            alone.write_arena(name, &mut b).unwrap();
+            assert!(a == b, "arena {name} differs from the trained mind");
+        }
+        // The list: the training works, no held-out one.
+        let list = crate::mindstore::load_learned(&saved).unwrap();
+        let list = String::from_utf8(list).unwrap();
+        let ids: Vec<&str> = list.lines().collect();
+        assert_eq!(ids.len(), train.len());
+        for w in &all {
+            assert_eq!(
+                ids.contains(&w.id.as_str()),
+                split(w.bucket) == "training",
+                "{}",
+                w.id
+            );
+        }
+        // Not with a loaded mind.
+        let both = Settings {
+            mind: Some(saved.clone()),
+            ..s
+        };
+        assert!(run(&corpus, &both).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -941,8 +1103,10 @@ mod tests {
             held: HELD_DEFAULT,
             mind: None,
             mixer: false,
+            save: None,
+            census: false,
         };
-        let (out, _) = run(&d, &s).unwrap();
+        let out = run(&d, &s).unwrap();
         assert!(out.contains("verdict"), "{out}");
         for row in [
             "monade frozen-global ",
@@ -1018,8 +1182,10 @@ mod tests {
             held: HELD_DEFAULT,
             mind: None,
             mixer: false,
+            save: None,
+            census: false,
         };
-        let (out, _) = run(&d, &s).unwrap();
+        let out = run(&d, &s).unwrap();
         let all = works(&d).unwrap();
         let trained = || {
             let mut m = Mind::with_memory(64 << 20);

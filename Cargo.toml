@@ -4,7 +4,7 @@ members = ["crates/monade-core", "crates/monade-run", "crates/xtask"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.9.9"
+version = "0.9.11"
 edition = "2021"
 publish = false
 

@@ -42,6 +42,7 @@
 pub mod address;
 pub mod atom;
 pub mod coder;
+pub mod dict;
 pub mod mind;
 pub mod mix;
 pub mod mixer;

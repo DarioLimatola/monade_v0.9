@@ -42,6 +42,7 @@
 
 use crate::atom::{input_gates, route, CharClass, Tensor8};
 use crate::coder::{Decoder, Encoder, Fenwick};
+use crate::dict::Dict;
 use crate::mix::{cost_q16, fixed_map, mix64, FixedMap};
 use crate::mixer::{Io, Mixer, Probe, Trie};
 use crate::scars::Scars;
@@ -198,6 +199,20 @@ pub struct Stats {
     pub sleeps: u64,
 }
 
+/// The contexts of one order along a text, for the memory census (0.9.11, phase 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderCensus {
+    /// Positions where a context of this order exists (enough units before).
+    pub positions: u64,
+    /// Positions whose context has a record.
+    pub present: u64,
+    /// Distinct contexts with a record.
+    pub distinct: u64,
+    /// Distinct contexts with a record whose strongest unit is the strongest of the context one
+    /// unit shorter (same first guess: candidates for pruning as redundant).
+    pub same_best: u64,
+}
+
 /// Errors of a saved mind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MindError(pub String);
@@ -220,9 +235,8 @@ struct Vote {
 /// The mind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mind {
-    units: Vec<String>,
+    units: Dict,
     counts: Vec<u32>,
-    index: FixedMap<String, u32>,
     total: u64,
     contexts: Table,
     near: FixedMap<u32, Vec<(u64, u64)>>,
@@ -325,9 +339,8 @@ impl Mind {
     /// A new, empty mind whose table of contexts holds `bytes` bytes (fixed for its life).
     pub fn with_memory(bytes: u64) -> Mind {
         Mind {
-            units: Vec::new(),
+            units: Dict::new(),
             counts: Vec::new(),
-            index: fixed_map(),
             total: 0,
             contexts: Table::with_bytes(bytes),
             near: fixed_map(),
@@ -430,7 +443,7 @@ impl Mind {
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
-            let id = self.index.get(unit).copied();
+            let id = self.units.get(unit);
             let chain = self.chain(&history);
             if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
                 r.hits += 1;
@@ -576,7 +589,7 @@ impl Mind {
             units: 1,
             ..Reading::default()
         };
-        let id = self.index.get(unit).copied();
+        let id = self.units.get(unit);
         let chain = self.chain(&self.history);
         let first = self.first_choice(&chain);
         if id.is_some() && first.map(|f| f.1) == id {
@@ -651,7 +664,11 @@ impl Mind {
                 .mixer
                 .unit(&self.contexts, &self.counts, &chain, None, io)
             {
-                Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
+                Some(i) => self
+                    .units
+                    .try_unit(i)
+                    .map(str::to_string)
+                    .ok_or_else(corrupt)?,
                 None => String::from_utf8(self.spelling.unspell(dec)).map_err(|_| corrupt())?,
             };
             self.learn(&chain, first, &unit);
@@ -681,7 +698,11 @@ impl Mind {
             self.exclude(view, ex);
         }
         let unit = match id {
-            Some(i) => self.units.get(i as usize).cloned().ok_or_else(corrupt)?,
+            Some(i) => self
+                .units
+                .try_unit(i)
+                .map(str::to_string)
+                .ok_or_else(corrupt)?,
             None => {
                 let (t, d) = self.dictionary(ex);
                 let mut known = None;
@@ -703,7 +724,7 @@ impl Mind {
                         }
                         let low = self.dictionary_low(i, ex);
                         dec.consume(low, u64::from(self.counts[i as usize]), t + d);
-                        known = Some(self.units[i as usize].clone());
+                        known = Some(self.units.unit(i).to_string());
                     } else {
                         dec.consume(t, d, t + d);
                     }
@@ -720,14 +741,12 @@ impl Mind {
 
     /// Learning after one unit: dictionary, penalty of a wrong first choice, links, history.
     fn learn(&mut self, chain: &[(i8, u64)], first: Option<(u64, u32)>, unit: &str) {
-        let (id, new) = match self.index.get(unit) {
-            Some(&i) => (i, false),
+        let (id, new) = match self.units.get(unit) {
+            Some(i) => (i, false),
             None => {
-                let i = self.units.len() as u32;
-                self.units.push(unit.to_string());
+                let i = self.units.push(unit);
                 self.counts.push(0);
                 self.cumulative.push(0);
-                self.index.insert(unit.to_string(), i);
                 (i, true)
             }
         };
@@ -774,7 +793,7 @@ impl Mind {
             .rev()
             .take(MAX_ORDER)
             .rev()
-            .map(|u| self.index.get(*u).copied().unwrap_or(u32::MAX))
+            .map(|u| self.units.get(u).unwrap_or(u32::MAX))
             .collect()
     }
 
@@ -863,7 +882,7 @@ impl Mind {
                 (
                     p,
                     Candidate {
-                        unit: self.units[id as usize].clone(),
+                        unit: self.units.unit(id).to_string(),
                         order,
                         count: c,
                         permille: ((u128::from(p) * 1000) >> 32) as u32,
@@ -893,7 +912,7 @@ impl Mind {
             };
             out.push_str(&c.unit);
             orders.push(c.order);
-            history.push(self.index.get(&c.unit).copied().unwrap_or(u32::MAX));
+            history.push(self.units.get(&c.unit).unwrap_or(u32::MAX));
             if history.len() > MAX_ORDER {
                 history.remove(0);
             }
@@ -918,7 +937,7 @@ impl Mind {
 
     /// The memory the mind uses, in bytes: the fixed table, the dictionary, the rest.
     pub fn memory_bytes(&self) -> u64 {
-        let units: u64 = self.units.iter().map(|u| 2 * u.len() as u64 + 110).sum();
+        let units: u64 = self.units.bytes() + 4 * self.counts.len() as u64;
         let near: u64 = self.near.values().map(|r| 16 * r.len() as u64 + 40).sum();
         self.contexts.bytes() + units + near + 300_000 + self.scars.words().0.len() as u64 * 16
     }
@@ -966,18 +985,15 @@ impl Mind {
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
-            let known = self.index.get(unit).copied();
+            let known = self.units.get(unit);
             if known.is_none() {
                 r.novel += 1;
                 self.spelling.spell_cost(unit);
             }
             let id = known.unwrap_or_else(|| {
-                let i = self.units.len() as u32;
-                let unit = unit.to_string();
-                self.units.push(unit.clone());
+                let i = self.units.push(unit);
                 self.counts.push(0);
                 self.cumulative.push(0);
-                self.index.insert(unit, i);
                 i
             });
             let counted = self.counts[id as usize] < u32::MAX;
@@ -1046,6 +1062,59 @@ impl Mind {
             }
         }
         st
+    }
+
+    /// The census of the contexts along `text`, order 1 … 8 (entry `k` is order `k + 1`); does
+    /// not learn. `seen` keeps the contexts already counted across calls (one text per work).
+    ///
+    /// ```
+    /// use monade_core::mind::{Mind, OrderCensus, MAX_ORDER};
+    /// let mut m = Mind::new();
+    /// m.read("a b a b a b a b");
+    /// let mut c = [OrderCensus::default(); MAX_ORDER];
+    /// let mut seen = Default::default();
+    /// m.census("a b a b", &mut c, &mut seen);
+    /// assert_eq!(c[0].positions, 6); // 7 units: the spaces are units too
+    /// assert!(c[0].present >= 1);
+    /// ```
+    pub fn census(
+        &self,
+        text: &str,
+        out: &mut [OrderCensus; MAX_ORDER],
+        seen: &mut [FixedMap<u64, ()>; MAX_ORDER],
+    ) {
+        let mut history: Vec<u32> = Vec::with_capacity(MAX_ORDER + 1);
+        for unit in units(text) {
+            if !history.is_empty() {
+                let keys = context_keys(&history);
+                for (k, &key) in keys.iter().enumerate() {
+                    let c = &mut out[k];
+                    c.positions += 1;
+                    if !self.contexts.contains(key) {
+                        continue;
+                    }
+                    c.present += 1;
+                    if seen[k].insert(key, ()).is_none() {
+                        c.distinct += 1;
+                        if k > 0 {
+                            let best = self.contexts.best(key);
+                            if best.is_some() && best == self.contexts.best(keys[k - 1]) {
+                                c.same_best += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            history.push(self.units.get(unit).unwrap_or(u32::MAX));
+            if history.len() > MAX_ORDER {
+                history.remove(0);
+            }
+        }
+    }
+
+    /// The shape of the table of contexts (records, nodes, leaves by links).
+    pub fn table_shape(&self) -> crate::table::Shape {
+        self.contexts.shape()
     }
 
     /// Everything read since the mind was born.
@@ -1140,8 +1209,10 @@ impl Mind {
                     let n = usize::from(rd.u8().ok_or_else(bad)?);
                     let b = rd.take(n).ok_or_else(bad)?;
                     let s = String::from_utf8(b).map_err(|_| bad())?;
-                    self.index.insert(s.clone(), self.units.len() as u32);
-                    self.units.push(s);
+                    let n = self.units.len() as u32;
+                    if self.units.push(&s) != n {
+                        return Err(bad());
+                    }
                     self.counts.push(c);
                     self.total += u64::from(c);
                 }
@@ -1429,7 +1500,7 @@ mod tests {
         let h = m.history_of("a ");
         let chain = m.chain(&h);
         let (key, choice) = m.first_choice(&chain).unwrap();
-        assert_eq!(m.units[choice as usize], "b");
+        assert_eq!(m.units.unit(choice), "b");
         assert!(m.contexts.contains(key));
     }
 
