@@ -39,7 +39,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--census yes]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
@@ -88,8 +88,12 @@ USAGE
            xz conditional (training <= 64 MiB): (training + held-out) - training, the
            compressor sees the training text the mind learned (PPMd memory = the table,
            at most 4095 MB); invalid UTF-8 is replaced by U+FFFD and counted;
-           --memory GB: table of the trained mind (default 3);
-           --save M: after the measure, saves the trained mind in M as a new
+           --memory GB: table of the trained mind (default 3); --memory-mb MB the same
+           in megabytes (for the curve of bits per character against memory);
+           --census yes: after training, where the table's bytes go and the contexts
+           of each order along the training text (phase 0 of the memory plan);
+           --save M: saves the trained mind in M right after training, before any
+           held-out work is read, with the list of the works learned, as a new
            generation (the previous one is kept; a lost or corrupt mind in M is
            refused, never overwritten);
            --mixer on|off: code with the octal mixer instead of the vote with
@@ -332,6 +336,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "mind",
                     "write-held",
                     "mixer",
+                    "memory-mb",
+                    "census",
                 ],
                 0,
             )?;
@@ -731,7 +737,7 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
     }
     let from = a.flag("mind").map(PathBuf::from);
     if let Some(m) = &from {
-        if let Some(f) = ["limit", "sleep-every", "save"]
+        if let Some(f) = ["limit", "sleep-every", "save", "census"]
             .into_iter()
             .find(|f| a.flag(f).is_some())
         {
@@ -760,9 +766,14 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         sleep_every: number(a, "sleep-every")?.map(|k| k * 1000),
         limit: number(a, "limit")?.map(|mb| mb << 20),
         near: number(a, "near")?.map_or(0, |d| d.min(64) as u32),
-        memory: number(a, "memory")?.map_or(bench::BENCH_MEMORY_DEFAULT, |gb| gb.max(1) << 30),
+        memory: match number(a, "memory-mb")? {
+            Some(mb) => mb.max(1) << 20,
+            None => number(a, "memory")?.map_or(bench::BENCH_MEMORY_DEFAULT, |gb| gb.max(1) << 30),
+        },
         held: number(a, "held")?.map_or(bench::HELD_DEFAULT, |mb| mb.max(1) << 20),
         mind: from,
+        save: a.flag("save").map(PathBuf::from),
+        census: yes_no(a, "census", false)?,
         mixer: match a.flag("mixer") {
             None => bench::MIXER_DEFAULT,
             Some("on") => true,
@@ -770,12 +781,7 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             Some(_) => return Err(CliError::Usage("--mixer is on or off".into())),
         },
     };
-    let (out, mind) = bench::run(&corpus, &settings)
-        .map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))?;
-    if let Some(save) = a.flag("save") {
-        mindstore::save(&PathBuf::from(save), &mind)?;
-    }
-    Ok(out)
+    bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
 }
 
 fn yes_no(a: &Args, name: &str, default: bool) -> Result<bool, CliError> {

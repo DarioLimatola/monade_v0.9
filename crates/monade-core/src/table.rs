@@ -38,7 +38,7 @@ pub const DEPTH: usize = 8;
 /// Partitions (one octal digit).
 pub const PARTS: usize = 8;
 /// Bytes of one record (56) with its key in the key column (8).
-pub const RECORD_BYTES: u64 = 64;
+pub const RECORD_BYTES: u64 = 56;
 /// Use of a partition (records in use, in thousandths) above which sleep deletes (Proposed).
 pub const FILL_HIGH: u64 = 900;
 /// Use of a partition (in thousandths) a sleep under pressure brings it down to (Proposed).
@@ -47,7 +47,7 @@ pub const FILL_LOW: u64 = 750;
 /// One record: key; 4 words (leaf: 8 ids; node: 8 child totals); 1 word (leaf: 8 scores;
 /// head node: distinct units | strongest unit << 32); 1 word (length, errors, flags, and for a
 /// child its parent: the digit it hangs from and the parent's index + 1, 0 if unknown).
-type Rec = [u64; 7];
+type Rec = [u64; 6];
 
 const PART_MASK: u64 = 7 << 61;
 const NODE: u64 = 1 << 16;
@@ -88,17 +88,17 @@ fn part_of(key: u64) -> usize {
 }
 
 fn len(r: &Rec) -> usize {
-    (r[6] & 0xff) as usize
+    (r[5] & 0xff) as usize
 }
 fn set_len(r: &mut Rec, n: usize) {
-    r[6] = (r[6] & !0xff) | n as u64;
+    r[5] = (r[5] & !0xff) | n as u64;
 }
 fn id_at(r: &Rec, k: usize) -> u32 {
-    (r[1 + k / 2] >> (32 * (k % 2))) as u32
+    (r[k / 2] >> (32 * (k % 2))) as u32
 }
 fn set_id(r: &mut Rec, k: usize, id: u32) {
     let shift = 32 * (k % 2);
-    let w = &mut r[1 + k / 2];
+    let w = &mut r[k / 2];
     *w = (*w & !(0xffff_ffffu64 << shift)) | (u64::from(id) << shift);
 }
 /// A node's total for child `k` (the same slots as the ids of a leaf).
@@ -110,41 +110,41 @@ fn add_total(r: &mut Rec, k: usize, delta: i64) {
     set_id(r, k, t);
 }
 fn score_at(r: &Rec, k: usize) -> Score {
-    Score::new((r[5] >> (8 * k)) as u8)
+    Score::new((r[4] >> (8 * k)) as u8)
 }
 fn set_score(r: &mut Rec, k: usize, s: Score) {
     let shift = 8 * k;
-    r[5] = (r[5] & !(0xffu64 << shift)) | (u64::from(s.get()) << shift);
+    r[4] = (r[4] & !(0xffu64 << shift)) | (u64::from(s.get()) << shift);
 }
 fn errors(r: &Rec) -> u8 {
-    (r[6] >> 8) as u8
+    (r[5] >> 8) as u8
 }
 fn set_errors(r: &mut Rec, e: u8) {
-    r[6] = (r[6] & !0xff00) | (u64::from(e) << 8);
+    r[5] = (r[5] & !0xff00) | (u64::from(e) << 8);
 }
 /// Links a child record to its parent (record index, digit), so that when the child gives
 /// way the parent's totals can forget it (0.9.8).
 fn set_parent(r: &mut Rec, parent: usize, digit: usize) {
-    r[6] = (r[6] & OWN) | ((digit as u64) << UP_DIGIT) | ((parent as u64 + 1) << UP_INDEX);
+    r[5] = (r[5] & OWN) | ((digit as u64) << UP_DIGIT) | ((parent as u64 + 1) << UP_INDEX);
 }
 fn parent_of(r: &Rec) -> Option<(usize, usize)> {
-    let up = r[6] >> UP_INDEX;
-    (up != 0).then(|| ((up - 1) as usize, ((r[6] >> UP_DIGIT) & 7) as usize))
+    let up = r[5] >> UP_INDEX;
+    (up != 0).then(|| ((up - 1) as usize, ((r[5] >> UP_DIGIT) & 7) as usize))
 }
 fn is_node(r: &Rec) -> bool {
-    r[6] & NODE != 0
+    r[5] & NODE != 0
 }
 fn is_head(r: &Rec) -> bool {
-    r[6] & HEAD != 0
+    r[5] & HEAD != 0
 }
 fn node_distinct(r: &Rec) -> u64 {
-    r[5] & 0xffff_ffff
+    r[4] & 0xffff_ffff
 }
 fn node_best(r: &Rec) -> u32 {
-    (r[5] >> 32) as u32
+    (r[4] >> 32) as u32
 }
 fn set_node_info(r: &mut Rec, distinct: u64, best: u32) {
-    r[5] = (distinct.min(u64::from(u32::MAX))) | (u64::from(best) << 32);
+    r[4] = (distinct.min(u64::from(u32::MAX))) | (u64::from(best) << 32);
 }
 fn leaf_total(r: &Rec) -> u64 {
     (0..len(r)).map(|k| count(score_at(r, k))).sum()
@@ -273,7 +273,7 @@ impl Part {
         let n = buckets * WAYS;
         Part {
             keys: vec![0u64; n],
-            recs: vec![[0u64; 7]; n],
+            recs: vec![[0u64; 6]; n],
             buckets,
             links: 0,
             evicted: 0,
@@ -330,7 +330,7 @@ impl Part {
         if self.keys[i] != 0 {
             self.give_way(i);
         }
-        self.recs[i] = [key, 0, 0, 0, 0, 0, 0];
+        self.recs[i] = [0; 6];
         self.keys[i] = key;
         if let Some((p, d)) = up {
             set_parent(&mut self.recs[i], p, d);
@@ -343,7 +343,7 @@ impl Part {
     /// counting them, "ghost" totals, until a sleep). The parent link is trusted only if the
     /// parent is a node whose child at that digit is this very key.
     fn give_way(&mut self, i: usize) {
-        let (key, up) = (self.recs[i][0], parent_of(&self.recs[i]));
+        let (key, up) = (self.keys[i], parent_of(&self.recs[i]));
         let (t, d) = self.drop_tree(i);
         self.forget(up, key, t, d);
     }
@@ -354,7 +354,7 @@ impl Part {
         for _ in 0..=DEPTH {
             let Some((p, digit)) = up else { break };
             let Some(&r) = self.recs.get(p) else { break };
-            if self.keys[p] == 0 || !is_node(&r) || child(r[0], digit) != key {
+            if self.keys[p] == 0 || !is_node(&r) || child(self.keys[p], digit) != key {
                 break;
             }
             add_total(
@@ -367,7 +367,7 @@ impl Part {
                 set_node_info(&mut self.recs[p], distinct, node_best(&r));
                 break;
             }
-            (key, up) = (r[0], parent_of(&r));
+            (key, up) = (self.keys[p], parent_of(&r));
         }
     }
 
@@ -376,8 +376,8 @@ impl Part {
     /// its parent's totals do not count: intervals past the total, the code broken.
     /// Returns the total and the number of the links cleared.
     fn drop_tree(&mut self, i: usize) -> (u64, u64) {
-        let r = self.recs[i];
-        self.recs[i] = [0; 7];
+        let (r, key) = (self.recs[i], self.keys[i]);
+        self.recs[i] = [0; 6];
         self.keys[i] = 0;
         self.evicted += 1;
         if !is_node(&r) {
@@ -386,7 +386,7 @@ impl Part {
         }
         let (mut t, mut d) = (0, 0);
         for s in 0..8 {
-            if let Some(c) = self.slot(child(r[0], s)) {
+            if let Some(c) = self.slot(child(key, s)) {
                 let (ct, cd) = self.drop_tree(c);
                 t += ct;
                 d += cd;
@@ -400,7 +400,7 @@ impl Part {
         let r = &self.recs[head];
         if is_node(r) {
             let b = node_best(r);
-            return self.count_of(r[0], b).map(|c| (b, c));
+            return self.count_of(self.keys[head], b).map(|c| (b, c));
         }
         (0..len(r))
             .max_by_key(|&k| (score_at(r, k), core::cmp::Reverse(k)))
@@ -417,7 +417,7 @@ impl Part {
                     .find(|&k| id_at(r, k) == id)
                     .map(|k| count(score_at(r, k)));
             }
-            i = self.slot(child(r[0], digit(id, level)))?;
+            i = self.slot(child(self.keys[i], digit(id, level)))?;
         }
         None
     }
@@ -432,7 +432,7 @@ impl Part {
                 return false;
             };
             let r = &mut self.recs[i];
-            r[6] |= HEAD;
+            r[5] |= HEAD;
             set_len(r, 1);
             set_id(r, 0, id);
             set_score(r, 0, init);
@@ -454,7 +454,7 @@ impl Part {
             }
             let d = digit(id, level);
             path.push((i, d));
-            let ck = child(self.recs[i][0], d);
+            let ck = child(self.keys[i], d);
             i = match self.slot(ck) {
                 Some(c) => c,
                 None => {
@@ -535,8 +535,8 @@ impl Part {
             let r = self.recs[head];
             let distinct = node_distinct(&r) + u64::from(added);
             let mut best = node_best(&r);
-            let mine = self.count_of(r[0], id).unwrap_or(0);
-            let theirs = self.count_of(r[0], best).unwrap_or(0);
+            let mine = self.count_of(self.keys[head], id).unwrap_or(0);
+            let theirs = self.count_of(self.keys[head], best).unwrap_or(0);
             if mine > theirs {
                 best = id;
             }
@@ -553,7 +553,7 @@ impl Part {
         level: usize,
         id: u32,
     ) -> bool {
-        let old = self.recs[leaf];
+        let (old, old_key) = (self.recs[leaf], self.keys[leaf]);
         let was_head = leaf == head;
         let best_before = if was_head {
             self.best_of(head).map(|b| b.0)
@@ -564,13 +564,13 @@ impl Part {
         // A leaf has no children: a record at a child key is an orphan of an earlier life of this
         // key (a mind saved by 0.9.7 may hold some until its next sleep).
         for d in 0..8 {
-            if let Some(c) = self.slot(child(old[0], d)) {
+            if let Some(c) = self.slot(child(old_key, d)) {
                 self.drop_tree(c);
             }
         }
         // The leaf becomes a node (a head keeps its distinct units and strongest unit).
-        let mut node = [old[0], 0, 0, 0, 0, 0, old[6] & !0xff];
-        node[6] |= NODE;
+        let mut node = [0, 0, 0, 0, 0, old[5] & !0xff];
+        node[5] |= NODE;
         self.recs[leaf] = node;
         if was_head {
             set_node_info(
@@ -585,7 +585,7 @@ impl Part {
         for k in 0..len(&old) {
             let (lid, s) = (id_at(&old, k), score_at(&old, k));
             let d = digit(lid, level);
-            let ck = child(old[0], d);
+            let ck = child(old_key, d);
             let placed = match self.slot(ck) {
                 Some(c) => Some(c),
                 None => self.take(ck, &pinned, Some((leaf, d))),
@@ -607,7 +607,7 @@ impl Part {
                     let distinct = node_distinct(&r).saturating_sub(1);
                     set_node_info(&mut self.recs[leaf], distinct, node_best(&r));
                 }
-                _ => self.forget(parent_of(&self.recs[leaf]), old[0], count(s), 1),
+                _ => self.forget(parent_of(&self.recs[leaf]), old_key, count(s), 1),
             }
         }
         // The totals above did not change; now insert `id` from this node down.
@@ -632,7 +632,7 @@ impl Part {
             }
             let d = digit(id, level);
             path.push((i, d));
-            let ck = child(self.recs[i][0], d);
+            let ck = child(self.keys[i], d);
             i = match self.slot(ck) {
                 Some(c) => c,
                 None => {
@@ -733,7 +733,9 @@ impl Part {
                         t = t.saturating_sub(c);
                         d = d.saturating_sub(1);
                     }
-                } else if let Some(c) = self.slot(child(r[0], ((g >> (3 * level)) & 7) as usize)) {
+                } else if let Some(c) =
+                    self.slot(child(self.keys[i], ((g >> (3 * level)) & 7) as usize))
+                {
                     v.work[kept] = (e, g, c);
                     kept += 1;
                 }
@@ -752,7 +754,7 @@ impl Part {
                 if total_at(r, d) == 0 {
                     continue;
                 }
-                if let Some(c) = self.slot(child(r[0], d)) {
+                if let Some(c) = self.slot(child(self.keys[i], d)) {
                     if self.each_link(c, f) {
                         return true;
                     }
@@ -830,7 +832,7 @@ impl Part {
             let s = pick(&totals, level, low)?;
             low += totals[..s].iter().sum::<u64>();
             prefix |= (s as u64) << (3 * level);
-            i = self.slot(child(r[0], s))?;
+            i = self.slot(child(self.keys[i], s))?;
         }
         None
     }
@@ -886,7 +888,7 @@ impl Part {
         if is_node(r) {
             for d in 0..8 {
                 if total_at(r, d) > 0 {
-                    self.all_links(child(r[0], d), out);
+                    self.all_links(child(self.keys[i], d), out);
                 }
             }
         } else {
@@ -912,7 +914,7 @@ impl Part {
             let (mut t, mut d, mut best): (u64, u64, Option<(u32, u64)>) = (0, 0, None);
             let mut node = r;
             for s in 0..8 {
-                let ck = child(r[0], s);
+                let ck = child(self.keys[i], s);
                 let (ct, cd, cb) = match self.slot(ck) {
                     Some(c) => {
                         let x = self.sleep_tree(c, head_key, threshold, touched, mark, out);
@@ -934,7 +936,7 @@ impl Part {
                 }
             }
             if t == 0 && !is_head(&r) {
-                self.recs[i] = [0; 7];
+                self.recs[i] = [0; 6];
                 self.keys[i] = 0;
                 return (0, 0, None);
             }
@@ -945,7 +947,7 @@ impl Part {
             return (t, d, best);
         }
         let n = len(&r);
-        let mut kept = [r[0], 0, 0, 0, 0, 0, r[6] & !0xff];
+        let mut kept = [0, 0, 0, 0, 0, r[5] & !0xff];
         let mut m = 0;
         let mut best: Option<(u32, u64)> = None;
         for k in 0..n {
@@ -964,7 +966,7 @@ impl Part {
             }
         }
         if m == 0 {
-            self.recs[i] = [0; 7];
+            self.recs[i] = [0; 6];
             self.keys[i] = 0;
             return (0, 0, None);
         }
@@ -978,7 +980,7 @@ impl Part {
         let r = self.recs[i];
         if is_node(&r) {
             for s in 0..8 {
-                if let Some(c) = self.slot(child(r[0], s)) {
+                if let Some(c) = self.slot(child(self.keys[i], s)) {
                     self.clear_tree(c, out);
                 }
             }
@@ -986,7 +988,7 @@ impl Part {
             out.deleted += len(&r) as u64;
             self.links -= len(&r) as u64;
         }
-        self.recs[i] = [0; 7];
+        self.recs[i] = [0; 6];
         self.keys[i] = 0;
     }
 
@@ -1066,14 +1068,14 @@ impl Part {
                 out.unreliable += 1;
                 continue;
             }
-            self.sleep_tree(i, r[0], threshold, &mut touched, mark, out);
+            self.sleep_tree(i, self.keys[i], threshold, &mut touched, mark, out);
             if self.keys[i] == 0 {
                 out.contexts_removed += 1;
             } else if !is_node(&self.recs[i]) || (0..8).any(|k| total_at(&self.recs[i], k) > 0) {
                 set_errors(&mut self.recs[i], 0);
             } else {
                 // A branched context left without links.
-                self.recs[i] = [0; 7];
+                self.recs[i] = [0; 6];
                 self.keys[i] = 0;
                 out.contexts_removed += 1;
             }
@@ -1087,11 +1089,33 @@ impl Part {
                 if !is_node(&self.recs[i]) {
                     self.links -= len(&self.recs[i]) as u64;
                 }
-                self.recs[i] = [0; 7];
+                self.recs[i] = [0; 6];
                 self.keys[i] = 0;
             }
         }
     }
+}
+
+/// The shape of a table ([`Table::shape`]).
+///
+/// ```
+/// use monade_core::table::Table;
+/// let sh = Table::with_bytes(1 << 20).shape();
+/// assert_eq!(sh.used, 0);
+/// assert!(sh.records > 0);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// Records of the table (fixed).
+    pub records: u64,
+    /// Records in use.
+    pub used: u64,
+    /// Heads: one per context.
+    pub heads: u64,
+    /// Nodes of branched contexts (8 totals each).
+    pub nodes: u64,
+    /// Leaves by their number of links, 0 … 8.
+    pub leaf_len: [u64; WAYS + 1],
 }
 
 /// The table: 8 partitions.
@@ -1238,18 +1262,47 @@ impl Table {
     /// The scores of every leaf (for the statistics).
     pub fn records(&self) -> impl Iterator<Item = (u64, Vec<Score>)> + '_ {
         self.parts.iter().flat_map(|p| {
-            p.recs
+            p.keys
                 .iter()
-                .filter(|r| r[0] != 0 && !is_node(r))
-                .map(|r| (r[0], (0..len(r)).map(|k| score_at(r, k)).collect()))
+                .zip(&p.recs)
+                .filter(|(k, r)| **k != 0 && !is_node(r))
+                .map(|(k, r)| (*k, (0..len(r)).map(|j| score_at(r, j)).collect()))
         })
+    }
+
+    /// The shape of the table, for the memory census (0.9.11, phase 0): records, records in
+    /// use, heads (contexts), nodes, and leaves by number of links.
+    pub fn shape(&self) -> Shape {
+        let mut sh = Shape::default();
+        for p in &self.parts {
+            sh.records += p.recs.len() as u64;
+            for (key, r) in p.keys.iter().zip(&p.recs) {
+                if *key == 0 {
+                    continue;
+                }
+                sh.used += 1;
+                sh.heads += u64::from(is_head(r));
+                if is_node(r) {
+                    sh.nodes += 1;
+                } else {
+                    sh.leaf_len[len(r).min(WAYS)] += 1;
+                }
+            }
+        }
+        sh
     }
 
     /// Contexts (heads) in the table.
     pub fn occupied(&self) -> u64 {
         self.parts
             .iter()
-            .map(|p| p.recs.iter().filter(|r| r[0] != 0 && is_head(r)).count() as u64)
+            .map(|p| {
+                p.keys
+                    .iter()
+                    .zip(&p.recs)
+                    .filter(|(k, r)| **k != 0 && is_head(r))
+                    .count() as u64
+            })
             .sum()
     }
 
@@ -1264,9 +1317,11 @@ impl Table {
             for x in &p.door {
                 w.write_all(&x.to_le_bytes())?;
             }
-            for (i, r) in p.recs.iter().enumerate() {
-                if r[0] != 0 {
+            // Each record as before 0.9.11: its key, then its words (the format is unchanged).
+            for (i, (key, r)) in p.keys.iter().zip(&p.recs).enumerate() {
+                if *key != 0 {
                     w.write_all(&(i as u64).to_le_bytes())?;
+                    w.write_all(&key.to_le_bytes())?;
                     for x in r {
                         w.write_all(&x.to_le_bytes())?;
                     }
@@ -1303,11 +1358,12 @@ impl Table {
                     break;
                 }
                 let i = usize::try_from(i).ok().filter(|&i| i < p.recs.len())?;
-                let mut r = [0u64; 7];
+                let key = next()?;
+                let mut r = [0u64; 6];
                 for x in &mut r {
                     *x = next()?;
                 }
-                if r[0] == 0 || len(&r) > WAYS {
+                if key == 0 || len(&r) > WAYS {
                     return None;
                 }
                 if !is_node(&r) {
@@ -1316,7 +1372,7 @@ impl Table {
                     }
                     p.links += len(&r) as u64;
                 }
-                p.keys[i] = r[0];
+                p.keys[i] = key;
                 p.recs[i] = r;
             }
         }
@@ -1426,7 +1482,7 @@ impl Table {
         }
         let p = &self.parts[b.part];
         let d = ((prefix >> (3 * b.level)) & 7) as usize;
-        let Some(c) = p.slot(child(p.recs[b.rec][0], d)) else {
+        let Some(c) = p.slot(child(p.keys[b.rec], d)) else {
             b.n = 0;
             b.node = false;
             return false;
@@ -1587,7 +1643,7 @@ mod tests {
                 }
                 let s = chosen?;
                 prefix.push(s);
-                i = p.slot(child(r[0], s))?;
+                i = p.slot(child(p.keys[i], s))?;
             }
             None
         }
@@ -1946,7 +2002,7 @@ mod tests {
             }
         }
         // The slots saturate at both ends.
-        let mut r: Rec = [1, 0, 0, 0, 0, 0, NODE];
+        let mut r: Rec = [0, 0, 0, 0, 0, NODE];
         set_id(&mut r, 0, u32::MAX - 2);
         add_total(&mut r, 0, i64::from(u32::MAX));
         add_total(&mut r, 1, -(1 << 40));

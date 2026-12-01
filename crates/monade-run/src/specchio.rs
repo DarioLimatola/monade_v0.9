@@ -310,9 +310,11 @@ impl Specchio {
                 held: bench::HELD_DEFAULT,
                 mind: None,
                 mixer: bench::MIXER_DEFAULT,
+                save: None,
+                census: false,
             };
             match bench::run(&corpus, &s) {
-                Ok((out, _)) => out,
+                Ok(out) => out,
                 Err(e) => format!("bench failed: {e}"),
             }
         })
