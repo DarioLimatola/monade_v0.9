@@ -1840,8 +1840,15 @@ mod tests {
     /// Returns the waste: the part of the total no unit can be coded in (ghost mass), and the
     /// distinct units counted but not coded.
     fn coding_is_valid(t: &Table, key: u64, ids: &[u32]) -> Result<(u64, u64), String> {
-        let (ex, mut v) = (excluded(ids), View::default());
-        let Some((tot, d)) = t.view(key, &ex, &mut v) else {
+        coding_is_valid_ex(t, key, &excluded(ids))
+    }
+
+    /// [`coding_is_valid`] with the exclusions already built (an [`Excluded`] holds a mark per
+    /// unit id up to the largest: deep ids are near 2^20, so building it at every check costs
+    /// megabytes of zeroing).
+    fn coding_is_valid_ex(t: &Table, key: u64, ex: &Excluded) -> Result<(u64, u64), String> {
+        let mut v = View::default();
+        let Some((tot, d)) = t.view(key, ex, &mut v) else {
             return Ok((0, 0));
         };
         let mut units: Vec<u32> = t.all_links(key).into_iter().map(|x| x.0).collect();
@@ -1849,7 +1856,7 @@ mod tests {
         units.dedup();
         let mut coded = Vec::new();
         for &u in units.iter().filter(|u| !ex.contains(**u)) {
-            let Some((low, c)) = t.locate(&v, u, &ex) else {
+            let Some((low, c)) = t.locate(&v, u, ex) else {
                 continue; // The encoder escapes: valid.
             };
             if c == 0 || low + c > tot {
@@ -1859,11 +1866,11 @@ mod tests {
                 ));
             }
             for x in [low, low + c / 2, low + c - 1] {
-                if t.seek(&v, x, &ex) != Some((u, low, c)) {
+                if t.seek(&v, x, ex) != Some((u, low, c)) {
                     return Err(format!(
                         "unit {u} [{low}, {}): seek({x}) = {:?}",
                         low + c,
-                        t.seek(&v, x, &ex)
+                        t.seek(&v, x, ex)
                     ));
                 }
             }
@@ -1883,7 +1890,12 @@ mod tests {
     /// [`coding_is_valid`], and no ghost (0.9.8): the total and the distinct units are exactly
     /// those of the links.
     fn coding_is_exact(t: &Table, key: u64, ids: &[u32]) -> Result<(), String> {
-        match coding_is_valid(t, key, ids)? {
+        coding_is_exact_ex(t, key, &excluded(ids))
+    }
+
+    /// [`coding_is_exact`] with the exclusions already built.
+    fn coding_is_exact_ex(t: &Table, key: u64, ex: &Excluded) -> Result<(), String> {
+        match coding_is_valid_ex(t, key, ex)? {
             (0, 0) => Ok(()),
             (w, d) => Err(format!("ghost: {w} of the total, {d} distinct units")),
         }
@@ -2040,13 +2052,14 @@ mod tests {
             ids.extend(0..24u32);
             let keys: Vec<u64> = (0..16u64).map(|k| (k + 1) << 6).collect();
             let ex: Vec<u32> = ex.iter().map(|&i| ids[i]).collect();
+            let sets = [excluded(&[]), excluded(&ex[..ex.len() / 2]), excluded(&ex)];
             for &(k, i, n) in &obs {
                 for j in 0..=n {
                     let id = if k >= 6 { ids[k as usize] } else { ids[(i + j) % ids.len()] };
                     t.observe(keys[k as usize], id, NO);
                     for &key in &keys[..6] {
-                        for e in [&[][..], &ex[..ex.len() / 2], &ex[..]] {
-                            if let Err(m) = coding_is_exact(&t, key, e) {
+                        for e in &sets {
+                            if let Err(m) = coding_is_exact_ex(&t, key, e) {
                                 prop_assert!(false, "context {key}: {m}");
                             }
                         }
