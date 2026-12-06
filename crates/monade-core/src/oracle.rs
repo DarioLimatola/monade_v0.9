@@ -373,6 +373,36 @@ pub fn nearest(
     all.into_iter().take(n).map(|(d, c)| (c, d)).collect()
 }
 
+/// A bundle of 1 to 8 parts, bit by bit: part `k` XOR role `k`, plus `tie` when the number
+/// of parts is even; a bit is set when more than half of them have it set.
+pub fn bundle(
+    parts: &[crate::word::Block],
+    roles: &[crate::word::Block],
+    tie: &crate::word::Block,
+) -> crate::word::Block {
+    let mut inputs: Vec<[bool; 512]> = parts
+        .iter()
+        .zip(roles)
+        .map(|(p, r)| {
+            let (a, b) = (block_bits(p), block_bits(r));
+            let mut x = [false; 512];
+            for i in 0..512 {
+                x[i] = a[i] != b[i];
+            }
+            x
+        })
+        .collect();
+    if parts.len().is_multiple_of(2) {
+        inputs.push(block_bits(tie));
+    }
+    let mut out = [false; 512];
+    for (i, o) in out.iter_mut().enumerate() {
+        let ones = inputs.iter().filter(|v| v[i]).count();
+        *o = 2 * ones > inputs.len();
+    }
+    bits_block(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

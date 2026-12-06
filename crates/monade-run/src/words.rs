@@ -33,6 +33,8 @@ pub struct Settings {
     pub near: Vec<String>,
     /// Measure T6 against this gold list.
     pub gold: Option<PathBuf>,
+    /// Measure the vectors of groups (test C of the neural plan) on the validation works.
+    pub vsa: bool,
 }
 
 /// How many nearest words are listed and measured.
@@ -265,6 +267,134 @@ fn signatures_text(
 }
 
 /// Runs `words` on the training works of `corpus`; returns the report.
+/// Test C of the neural plan (`docs`: piano-motore-neurale, 2026-12-05): bundles of 8 words.
+/// Thresholds fixed before the first run: random index vectors ≥ 99 % of the parts back;
+/// learned signatures ≥ 90 % (stop below: 512 bits do not hold groups of 8 learned words);
+/// a sentence with one word changed nearer than another sentence in ≥ 95 % of the samples,
+/// with mean distance ≤ 0.7 of it; the control that must fail: the same words in another
+/// order (reversed) at ≥ 0.9 of the distance of another sentence.
+fn vsa_measure(index: &[Block], sigs: &[Block], cands: &[u32], windows: &[[u32; 8]]) -> String {
+    use monade_core::mix::mix64;
+    use monade_core::vsa::Roles;
+    const SAMPLES: u64 = 2000;
+    let roles = Roles::new(&Space::genesis());
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "vsa (test C): {} candidate words · {} windows of 8 words in the validation works · {SAMPLES} samples each",
+        cands.len(),
+        windows.len()
+    );
+    if cands.is_empty() {
+        return out;
+    }
+    let pick = |seed: u64| cands[(mix64(seed) % cands.len() as u64) as usize];
+    let recovery = |known: &[Block], groups: &mut dyn Iterator<Item = [u32; 8]>| {
+        let (mut part, mut all, mut n) = (0u64, 0u64, 0u64);
+        for g in groups {
+            let parts: Vec<Block> = g.iter().map(|&i| known[i as usize]).collect();
+            let v = roles.bundle(&parts).expect("8 parts");
+            let back = roles.recover(&v, 8, known, cands);
+            let right = back.iter().zip(&g).filter(|(a, b)| a == b).count() as u64;
+            part += right;
+            all += u64::from(right == 8);
+            n += 1;
+        }
+        (part * 1000 / (8 * n).max(1), all * 1000 / n.max(1))
+    };
+    let random_groups = |salt: u64| {
+        (0..SAMPLES).map(move |s| {
+            let mut g = [0u32; 8];
+            for (k, x) in g.iter_mut().enumerate() {
+                *x = pick(salt ^ (s * 8 + k as u64));
+            }
+            g
+        })
+    };
+    let pct = |x: u64| format!("{}.{} %", x / 10, x % 10);
+    let verdict = |ok: bool| if ok { "PASSED" } else { "FAILED" };
+    let (p1, a1) = recovery(index, &mut random_groups(0x5157));
+    let _ = writeln!(
+        out,
+        "  random vectors, random groups:   part back {} · all 8 back {} · {} (≥ 99 %)",
+        pct(p1),
+        pct(a1),
+        verdict(p1 >= 990)
+    );
+    let (p2, a2) = recovery(sigs, &mut random_groups(0x5158));
+    let _ = writeln!(
+        out,
+        "  learned signatures, random groups: part back {} · all 8 back {} · {} (≥ 90 %)",
+        pct(p2),
+        pct(a2),
+        verdict(p2 >= 900)
+    );
+    if windows.len() < 2 {
+        let _ = writeln!(
+            out,
+            "  not enough windows of 8 words in the validation works"
+        );
+        return out;
+    }
+    let take = |s: u64| windows[(mix64(0x5159 ^ s) % windows.len() as u64) as usize];
+    let (p3, a3) = recovery(sigs, &mut (0..SAMPLES).map(take));
+    let _ = writeln!(
+        out,
+        "  learned signatures, real windows: part back {} · all 8 back {} · {} (≥ 90 %)",
+        pct(p3),
+        pct(a3),
+        verdict(p3 >= 900)
+    );
+    let bundle = |g: &[u32; 8]| {
+        let parts: Vec<Block> = g.iter().map(|&i| sigs[i as usize]).collect();
+        roles.bundle(&parts).expect("8 parts")
+    };
+    let (mut nearer, mut d_one, mut d_other, mut d_rev) = (0u64, 0u64, 0u64, 0u64);
+    for s in 0..SAMPLES {
+        let w = take(s);
+        let mut other = take(s ^ 0xffff_0000);
+        if other == w {
+            other = take(s.wrapping_add(7_777_777));
+        }
+        let mut one = w;
+        let k = (mix64(0x515a ^ s) % 8) as usize;
+        one[k] = pick(0x515b ^ s);
+        let mut rev = w;
+        rev.reverse();
+        let v = bundle(&w);
+        let (a, b, c) = (
+            v.hamming(&bundle(&one)),
+            v.hamming(&bundle(&other)),
+            v.hamming(&bundle(&rev)),
+        );
+        nearer += u64::from(a < b);
+        d_one += a;
+        d_other += b;
+        d_rev += c;
+    }
+    let near = nearer * 1000 / SAMPLES;
+    let ratio = d_one * 1000 / d_other.max(1);
+    let rev = d_rev * 1000 / d_other.max(1);
+    let _ = writeln!(
+        out,
+        "  one word changed: nearer than another sentence {} (≥ 95 %) · mean distance {} vs {} (ratio {}, ≤ 0.700) · {}",
+        pct(near),
+        d_one / SAMPLES,
+        d_other / SAMPLES,
+        format_args!("0.{ratio:03}"),
+        verdict(near >= 950 && ratio <= 700)
+    );
+    let _ = writeln!(
+        out,
+        "  control, same words reversed: mean distance {} (ratio {}.{:03} of another sentence, must be ≥ 0.900) · {}",
+        d_rev / SAMPLES,
+        rev / 1000,
+        rev % 1000,
+        verdict(rev >= 900)
+    );
+    out
+}
+
 pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
     s.sig.check().map_err(|e| e.to_string())?;
     bench::ready(corpus)?;
@@ -357,6 +487,40 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
         let text = std::fs::read_to_string(g).map_err(|e| format!("{}: {e}", g.display()))?;
         out.push_str(&measure(&text, dict, &sigs, &cands)?);
     }
+    if s.vsa {
+        let valid: Vec<&Work> = all
+            .iter()
+            .filter(|w| bench::split(w.bucket) == "validation")
+            .collect();
+        let mut windows: Vec<[u32; 8]> = Vec::new();
+        let is_cand: Vec<bool> = (0..dict.len() as u32)
+            .map(|i| is_word(dict.unit(i)))
+            .collect();
+        for item in prefetch(&valid) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            let ids = dict.stream(&text, st.keep);
+            // Windows of 8 consecutive words of the dictionary, not overlapping.
+            let mut run: Vec<u32> = Vec::new();
+            for id in ids {
+                match id.filter(|&i| is_cand[i as usize]) {
+                    Some(i) => {
+                        run.push(i);
+                        if run.len() == 8 {
+                            let mut w = [0u32; 8];
+                            w.copy_from_slice(&run);
+                            windows.push(w);
+                            run.clear();
+                        }
+                    }
+                    None => run.clear(),
+                }
+            }
+        }
+        let index: Vec<Block> = (0..dict.len() as u32)
+            .map(|i| learner.index(i).unwrap_or(Block::ZERO))
+            .collect();
+        out.push_str(&vsa_measure(&index, &sigs, &cands, &windows));
+    }
     if let Some(path) = &s.out {
         let text = signatures_text(st, dict, &sigs, &cands);
         std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -416,11 +580,13 @@ mod tests {
             out: Some(out_file.clone()),
             near: vec!["king".into(), "nowhere".into()],
             gold: Some(gold),
+            vsa: true,
         };
         let out = run(&dir, &s).unwrap();
         assert!(out.contains("near king"), "{out}");
         assert!(out.contains("near nowhere: not in the dictionary"), "{out}");
         assert!(out.contains("T6 (a) within language:"), "{out}");
+        assert!(out.contains("random vectors, random groups"), "{out}");
         assert!(out.contains("times): queen 92"), "{out}");
         assert!(
             out.contains("missing (not in the dictionary): king/König"),

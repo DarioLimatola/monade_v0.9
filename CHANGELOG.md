@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
+
+- **Vectors of groups (`vsa.rs`, test C):** up to 8 blocks of 512 bits bound to 8 fixed roles
+  (XOR) and joined by majority (a 9th fixed block breaks the ties of an even number), the parts
+  read back by the nearest known block (Hamming). The same function joins groups into sentences
+  (recursion 1 : 8). Oracle + property tests. `monade-run words --vsa yes` measures it on the
+  validation works, with thresholds fixed before the run. Not used by prediction.
+- **Window over words (test A, `--words yes|no|control` in bench, default no):** the contexts
+  of the last 2, 3, 4 words (spaces and signs skipped, with the unit after the last word), in
+  the same table, as 3 more inputs of the octal mixer (`mixer::WORD_ORDERS`). `control`: the
+  window skips the last 8 words. The arena `mixer` grows (version 2): minds saved before are
+  refused. Off, the codes are unchanged (golden checks).
+
 ## 0.9.11 — unreleased (memory plan, clean save)
 
 0.9.9 (`tools/t11.ps1`, reference run and learn curve) had no entry; 0.9.10 is skipped.

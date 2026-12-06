@@ -310,6 +310,7 @@ impl Specchio {
                 held: bench::HELD_DEFAULT,
                 mind: None,
                 mixer: bench::MIXER_DEFAULT,
+                words: None,
                 save: None,
                 census: false,
             };

@@ -262,6 +262,10 @@ pub struct Settings {
     /// Code with the octal mixer (0.9.8, T4) instead of the vote with escapes: the trained,
     /// frozen and cold minds alike.
     pub mixer: bool,
+    /// The attention window over words (0.9.12, test A of the neural plan): `Some(0)` on,
+    /// `Some(8)` the control (a window of words that skips the last 8), `None` off. Only with
+    /// the mixer; the trained, frozen and cold minds alike.
+    pub words: Option<usize>,
     /// Save the trained mind in this folder, with the list of the works it learned, right after
     /// training and before any held-out work is read (0.9.11, P0: the mind saved is the mind
     /// measured frozen, never one that read validation or test text). Not with `mind`.
@@ -282,6 +286,12 @@ pub const HELD_DEFAULT: u64 = 16 << 20;
 /// Whether the bench codes with the octal mixer when not told (0.9.8, T4: measured better by
 /// 0.15 bits per character after training, 0.13 cold, and not slower on the held-out measure).
 pub const MIXER_DEFAULT: bool = true;
+
+/// The window over words of a mind (see [`Settings::words`]).
+fn set_words(mind: &mut Mind, words: Option<usize>) {
+    mind.set_words(words.is_some());
+    mind.set_words_lag(words.unwrap_or(0));
+}
 
 /// The training works, in a fixed order mixed by hash (languages and authors interleaved).
 pub fn training(all: &[Work]) -> Vec<&Work> {
@@ -571,6 +581,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     };
     mind.set_near(s.near);
     mind.set_mixer(s.mixer);
+    set_words(&mut mind, s.words);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
     let mut since_sleep = 0u64;
@@ -701,7 +712,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     // Cold: a new mind writes the held-out works as real bits; another new mind decodes them;
     // the plain PPM measures the same text at the same time, in its own thread.
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
-    let (near, mixer) = (s.near, s.mixer);
+    let (near, mixer, words) = (s.near, s.mixer, s.words);
     eprintln!("bench: cold PPM and encode/decode start");
     let cold_start = Instant::now();
     let (ppm_q16, coded, cold, decoded) = std::thread::scope(|sc| {
@@ -709,11 +720,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         let mut cold_mind = Mind::with_memory(cold_bytes);
         cold_mind.set_near(near);
         cold_mind.set_mixer(mixer);
+        set_words(&mut cold_mind, words);
         let (coded, cold) = cold_mind.encode(&held_text);
         drop(cold_mind);
         let mut decoder = Mind::with_memory(cold_bytes);
         decoder.set_near(near);
         decoder.set_mixer(mixer);
+        set_words(&mut decoder, words);
         let decoded = decoder
             .decode(&coded)
             .map(|t| t == held_text)
@@ -774,6 +787,20 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             "not read".to_string()
         } else {
             train_replaced.to_string()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "predictor   {} · words {}",
+        if s.mixer {
+            "octal mixer"
+        } else {
+            "vote with escapes"
+        },
+        match s.words {
+            None => "off".to_string(),
+            Some(0) => "on (contexts of the last 2, 3, 4 words, test A)".to_string(),
+            Some(l) => format!("control (the window skips the last {l} words)"),
         }
     );
     let _ = writeln!(
@@ -978,6 +1005,7 @@ mod tests {
             held: HELD_DEFAULT,
             mind,
             mixer: true,
+            words: None,
             save: None,
             census: false,
         };
@@ -1032,6 +1060,7 @@ mod tests {
             held: HELD_DEFAULT,
             mind: None,
             mixer: true,
+            words: None,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1103,6 +1132,7 @@ mod tests {
             held: HELD_DEFAULT,
             mind: None,
             mixer: false,
+            words: None,
             save: None,
             census: false,
         };
@@ -1182,6 +1212,7 @@ mod tests {
             held: HELD_DEFAULT,
             mind: None,
             mixer: false,
+            words: None,
             save: None,
             census: false,
         };
