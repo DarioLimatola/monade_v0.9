@@ -16,7 +16,7 @@ use crate::bench::{self, prefetch, training, Work};
 use monade_core::signature::{is_word, nearest, Counts, Dictionary, Learner};
 use monade_core::space::Space;
 use monade_core::word::Block;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -35,6 +35,10 @@ pub struct Settings {
     pub gold: Option<PathBuf>,
     /// Measure the vectors of groups (test C of the neural plan) on the validation works.
     pub vsa: bool,
+    /// Measure whether the signatures predict the word after (gate of plan P1).
+    pub predict: bool,
+    /// Build the semantic octal address of the words and measure it (plan P1).
+    pub concepts: bool,
 }
 
 /// How many nearest words are listed and measured.
@@ -395,6 +399,360 @@ fn vsa_measure(index: &[Block], sigs: &[Block], cands: &[u32], windows: &[[u32; 
     out
 }
 
+/// One sample of the test of prediction: the three words before and the word after.
+type Sample = [u32; 4];
+
+/// Majority of three blocks, bit by bit.
+fn majority3(a: &Block, b: &Block, c: &Block) -> Block {
+    let mut out = Block::ZERO;
+    for j in 0..8 {
+        let (x, y, z) = (a.0[j].bits(), b.0[j].bits(), c.0[j].bits());
+        out.0[j] = monade_core::word::Word::new((x & y) | (x & z) | (y & z));
+    }
+    out
+}
+
+/// The rank of `t` among the candidates by Hamming distance of their index vector to `q`
+/// (ties by id): 0 is the nearest.
+fn rank(index: &[Block], q: &Block, t: u32, cands: &[u32]) -> u64 {
+    let dt = q.hamming(&index[t as usize]);
+    cands
+        .iter()
+        .filter(|&&c| c != t)
+        .filter(|&&c| {
+            let d = q.hamming(&index[c as usize]);
+            d < dt || (d == dt && c < t)
+        })
+        .count() as u64
+}
+
+/// Hits at 1 and at 8 of one predictor in one group of samples.
+#[derive(Default, Clone, Copy)]
+struct Hits {
+    one: u64,
+    eight: u64,
+}
+
+impl Hits {
+    fn add(&mut self, r: u64) {
+        self.one += u64::from(r == 0);
+        self.eight += u64::from(r < 8);
+    }
+}
+
+/// The upstream gate of plan P1 (plane 3 in the mixer), without the mixer: do the signatures
+/// predict the word after better than its frequency alone?
+///
+/// A signature holds the index vectors of the neighbours turned by their relative position, so
+/// the signature of the word before turned back by 1 (and of the words 2 and 3 before turned
+/// back by 2 and 3) is a query for the index vector of the word after: order 1 = that query,
+/// order 3 = majority of the three. The true word is ranked among the candidate words by
+/// Hamming distance. Groups: all samples; the pair of the two words before seen in training or
+/// never seen (where the table has only order 1 of words and generalization must help).
+/// Baselines: the 8 most frequent words; the 8 most frequent successors of the word before in
+/// training (exact identities, no signatures: information only). Control: the same queries with
+/// the signatures permuted among the units.
+///
+/// Thresholds fixed before the first run: PASSED if, for the query of order 1 or of order 3,
+/// hit@8 is at least 2.0 points over the frequency both on all samples and on the unseen pairs,
+/// and the control's gain over frequency on the unseen pairs is below 1/3 of that gain.
+fn predict_measure(
+    index: &[Block],
+    sigs: &[Block],
+    cands: &[u32],
+    samples: &[Sample],
+    seen: &HashSet<u64>,
+    succ: &[Vec<u32>],
+) -> String {
+    use monade_core::mix::mix64;
+    use monade_core::signature::rotate;
+    const SAMPLES: u64 = 5000;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "predict (gate of P1): {} candidate words · {} positions in the validation works · {} samples",
+        cands.len(),
+        samples.len(),
+        SAMPLES.min(samples.len() as u64)
+    );
+    if samples.is_empty() || cands.len() < 9 {
+        return out;
+    }
+    // Signatures permuted among the units (Fisher-Yates, fixed seed).
+    let mut perm: Vec<Block> = sigs.to_vec();
+    for i in (1..perm.len()).rev() {
+        let j = (mix64(0x9e3 ^ i as u64) % (i as u64 + 1)) as usize;
+        perm.swap(i, j);
+    }
+    let pos: BTreeMap<u32, u64> = cands
+        .iter()
+        .enumerate()
+        .map(|(k, &c)| (c, k as u64))
+        .collect();
+    // Groups: 0 all, 1 pair seen, 2 pair never seen. Predictors: 0 frequency, 1 successors,
+    // 2 order 1, 3 order 3, 4 control order 1, 5 control order 3.
+    let mut h = [[Hits::default(); 6]; 3];
+    let mut n = [0u64; 3];
+    let take = SAMPLES.min(samples.len() as u64);
+    for s in 0..take {
+        let k = if samples.len() as u64 <= SAMPLES {
+            s as usize
+        } else {
+            (mix64(0x7e57 ^ s) % samples.len() as u64) as usize
+        };
+        let [w3, w2, w1, t] = samples[k];
+        let g = if seen.contains(&(u64::from(w2) << 32 | u64::from(w1))) {
+            1
+        } else {
+            2
+        };
+        let freq = pos[&t];
+        let suc = succ[w1 as usize]
+            .iter()
+            .position(|&x| x == t)
+            .map_or(u64::MAX, |p| p as u64);
+        let ranks = |sg: &[Block]| {
+            let q1 = rotate(&sg[w1 as usize], 511);
+            let q2 = rotate(&sg[w2 as usize], 510);
+            let q3 = rotate(&sg[w3 as usize], 509);
+            (
+                rank(index, &q1, t, cands),
+                rank(index, &majority3(&q1, &q2, &q3), t, cands),
+            )
+        };
+        let (o1, o3) = ranks(sigs);
+        let (c1, c3) = ranks(&perm);
+        for gg in [0, g] {
+            n[gg] += 1;
+            for (p, r) in [freq, suc, o1, o3, c1, c3].into_iter().enumerate() {
+                h[gg][p].add(r);
+            }
+        }
+    }
+    let pct = |x: u64, m: u64| {
+        let t = x * 1000 / m.max(1);
+        format!("{}.{} %", t / 10, t % 10)
+    };
+    let names = [
+        "frequency",
+        "successors of w-1 (exact, info)",
+        "signatures, order 1",
+        "signatures, order 3",
+        "control permuted, order 1",
+        "control permuted, order 3",
+    ];
+    for (g, gname) in ["all", "pair (w-2,w-1) seen", "pair (w-2,w-1) never seen"]
+        .iter()
+        .enumerate()
+    {
+        let _ = writeln!(out, "  {gname}: {} samples", n[g]);
+        for (p, name) in names.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "    {name:<32} hit@1 {:>7} · hit@8 {:>7}",
+                pct(h[g][p].one, n[g]),
+                pct(h[g][p].eight, n[g])
+            );
+        }
+    }
+    // Gains in tenths of a point.
+    let gain = |g: usize, p: usize| {
+        (h[g][p].eight as i64 - h[g][0].eight as i64) * 1000 / n[g].max(1) as i64
+    };
+    let mut pass = false;
+    for (q, c, name) in [(2, 4, "order 1"), (3, 5, "order 3")] {
+        let (all, unseen, ctl) = (gain(0, q), gain(2, q), gain(2, c));
+        let ok = all >= 20 && unseen >= 20 && ctl * 3 < unseen;
+        pass |= ok;
+        let _ = writeln!(
+            out,
+            "  {name}: gain hit@8 over frequency all {:+}.{} · never seen {:+}.{} points · control {:+}.{} (< 1/3) · {}",
+            all / 10,
+            (all % 10).abs(),
+            unseen / 10,
+            (unseen % 10).abs(),
+            ctl / 10,
+            (ctl % 10).abs(),
+            if ok { "PASSED" } else { "FAILED" }
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  gate (≥ +2.0 points all and never seen, control < 1/3): {}",
+        if pass { "PASSED" } else { "FAILED" }
+    );
+    out
+}
+
+/// The cross-entropy (millibits per word) of the concept of the word after, at `digits`
+/// digits: given the concept of the word before (first) or alone (second), with add-one counts
+/// learned on the training pairs.
+fn descent_bits(train: &[(u16, u16)], valid: &[(u16, u16)], digits: u32) -> (u64, u64) {
+    use monade_core::concepts::prefix;
+    use monade_core::mix::cost_q16;
+    let k = 1usize << (3 * digits);
+    let mut pair = vec![0u64; k * k];
+    let mut row = vec![0u64; k];
+    let mut col = vec![0u64; k];
+    for &(a, b) in train {
+        let (a, b) = (prefix(a, digits) as usize, prefix(b, digits) as usize);
+        pair[a * k + b] += 1;
+        row[a] += 1;
+        col[b] += 1;
+    }
+    let total = train.len() as u64;
+    let (mut cond, mut alone) = (0u64, 0u64);
+    for &(a, b) in valid {
+        let (a, b) = (prefix(a, digits) as usize, prefix(b, digits) as usize);
+        cond += cost_q16(pair[a * k + b] + 1, row[a] + k as u64);
+        alone += cost_q16(col[b] + 1, total + k as u64);
+    }
+    let n = valid.len().max(1) as u64;
+    (cond * 1000 / 65536 / n, alone * 1000 / 65536 / n)
+}
+
+/// The semantic octal address of the words (plan P1): the concepts of the first level with
+/// their most frequent words; the gold pairs that share a prefix against chance; the descent
+/// (the concept of the word before tells the concept of the word after), against the same
+/// measure on addresses made from permuted signatures (control).
+///
+/// Thresholds fixed before the first run: the gold pairs within a language share their first
+/// digit at least 2 × chance; the descent saves at least 0.100 bits per word at 1 digit and the
+/// control saves less than 1/3 of it.
+fn concepts_measure(
+    dict: &Dictionary,
+    sigs: &[Block],
+    cands: &[u32],
+    gold: Option<&BTreeMap<String, Part>>,
+    train: &[(u32, u32)],
+    valid: &[(u32, u32)],
+) -> String {
+    use monade_core::concepts::{addresses, prefix, DEPTH};
+    use monade_core::mix::mix64;
+    let mut out = String::new();
+    let addr = addresses(sigs, cands, DEPTH);
+    let mut size = [0usize; 8];
+    for &c in cands {
+        size[prefix(addr[c as usize], 1) as usize] += 1;
+    }
+    let _ = writeln!(
+        out,
+        "concepts: {} words · {DEPTH} octal digits · sizes of the first level {:?}",
+        cands.len(),
+        size
+    );
+    for d in 0..8u16 {
+        let words: Vec<&str> = cands
+            .iter()
+            .filter(|&&c| prefix(addr[c as usize], 1) == d)
+            .take(12)
+            .map(|&c| dict.unit(c))
+            .collect();
+        let _ = writeln!(out, "  {d}: {}", words.join(" "));
+    }
+    // Chance that two random words share a prefix of `digits` digits.
+    let chance = |digits: u32| {
+        let mut n: BTreeMap<u16, u64> = BTreeMap::new();
+        for &c in cands {
+            *n.entry(prefix(addr[c as usize], digits)).or_insert(0) += 1;
+        }
+        let t = cands.len() as u64;
+        n.values().map(|x| x * x).sum::<u64>() * 1000 / (t * t).max(1)
+    };
+    let pm = |x: u64| format!("{}.{} %", x / 10, x % 10);
+    let mut gold_ok = true;
+    if let Some(parts) = gold {
+        for (name, part) in parts {
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            for (&q, set) in &part.gold {
+                for &g in set {
+                    if q < g {
+                        pairs.push((q, g));
+                    }
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+            let mut line = format!("  gold {name} ({} pairs): share", pairs.len());
+            for digits in 1..=DEPTH {
+                let same = pairs
+                    .iter()
+                    .filter(|(a, b)| {
+                        prefix(addr[*a as usize], digits) == prefix(addr[*b as usize], digits)
+                    })
+                    .count() as u64;
+                let got = same * 1000 / pairs.len() as u64;
+                let ch = chance(digits);
+                if digits == 1 && name.starts_with("within") && got < 2 * ch {
+                    gold_ok = false;
+                }
+                let _ = write!(line, " · {digits} digit {} (chance {})", pm(got), pm(ch));
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(
+            out,
+            "  gold within a language: first digit ≥ 2 × chance: {}",
+            if gold_ok { "PASSED" } else { "FAILED" }
+        );
+    }
+    // Descent, on the real addresses and on addresses of permuted signatures.
+    let mut perm: Vec<Block> = sigs.to_vec();
+    for i in (1..perm.len()).rev() {
+        let j = (mix64(0xc0c ^ i as u64) % (i as u64 + 1)) as usize;
+        perm.swap(i, j);
+    }
+    let control = addresses(&perm, cands, DEPTH);
+    let map = |a: &[u16], v: &[(u32, u32)]| -> Vec<(u16, u16)> {
+        v.iter()
+            .map(|&(x, y)| (a[x as usize], a[y as usize]))
+            .collect()
+    };
+    let (tr, va) = (map(&addr, train), map(&addr, valid));
+    let (ctr, cva) = (map(&control, train), map(&control, valid));
+    let _ = writeln!(
+        out,
+        "  descent (concept of the word after, given the concept of the word before): {} training pairs · {} validation pairs",
+        train.len(),
+        valid.len()
+    );
+    let mut saved1 = (0i64, 0i64);
+    let mb = |x: i64| {
+        format!(
+            "{}{}.{:03}",
+            if x < 0 { "-" } else { "" },
+            x.abs() / 1000,
+            x.abs() % 1000
+        )
+    };
+    for digits in 1..=DEPTH {
+        let (c, a) = descent_bits(&tr, &va, digits);
+        let (cc, ca) = descent_bits(&ctr, &cva, digits);
+        let (save, csave) = (a as i64 - c as i64, ca as i64 - cc as i64);
+        if digits == 1 {
+            saved1 = (save, csave);
+        }
+        let _ = writeln!(
+            out,
+            "    {digits} digit: {} bits given the word before vs {} alone (saves {}) · control {} vs {} (saves {})",
+            mb(c as i64),
+            mb(a as i64),
+            mb(save),
+            mb(cc as i64),
+            mb(ca as i64),
+            mb(csave)
+        );
+    }
+    let ok = saved1.0 >= 100 && saved1.1 * 3 < saved1.0;
+    let _ = writeln!(
+        out,
+        "  descent at 1 digit: saves ≥ 0.100 bits, control < 1/3: {}",
+        if ok { "PASSED" } else { "FAILED" }
+    );
+    out
+}
+
 pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
     s.sig.check().map_err(|e| e.to_string())?;
     bench::ready(corpus)?;
@@ -483,9 +841,48 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
             }
         }
     }
+    let mut gold_parts = None;
     if let Some(g) = &s.gold {
         let text = std::fs::read_to_string(g).map_err(|e| format!("{}: {e}", g.display()))?;
         out.push_str(&measure(&text, dict, &sigs, &cands)?);
+        gold_parts = Some(read_gold(&text, dict)?);
+    }
+    if s.concepts {
+        let is_cand: Vec<bool> = (0..dict.len() as u32)
+            .map(|i| is_word(dict.unit(i)))
+            .collect();
+        // Pairs of words next to each other (signs and other units break a pair).
+        let pairs = |ids: &[Option<u32>], into: &mut Vec<(u32, u32)>| {
+            for w in ids.windows(2) {
+                if let [Some(a), Some(b)] = *w {
+                    if is_cand[a as usize] && is_cand[b as usize] {
+                        into.push((a, b));
+                    }
+                }
+            }
+        };
+        let mut train_pairs: Vec<(u32, u32)> = Vec::new();
+        for item in prefetch(&used) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            pairs(&dict.stream(&text, st.keep), &mut train_pairs);
+        }
+        let valid: Vec<&Work> = all
+            .iter()
+            .filter(|w| bench::split(w.bucket) == "validation")
+            .collect();
+        let mut valid_pairs: Vec<(u32, u32)> = Vec::new();
+        for item in prefetch(&valid) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            pairs(&dict.stream(&text, st.keep), &mut valid_pairs);
+        }
+        out.push_str(&concepts_measure(
+            dict,
+            &sigs,
+            &cands,
+            gold_parts.as_ref(),
+            &train_pairs,
+            &valid_pairs,
+        ));
     }
     if s.vsa {
         let valid: Vec<&Work> = all
@@ -520,6 +917,60 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
             .map(|i| learner.index(i).unwrap_or(Block::ZERO))
             .collect();
         out.push_str(&vsa_measure(&index, &sigs, &cands, &windows));
+    }
+    if s.predict {
+        let is_cand: Vec<bool> = (0..dict.len() as u32)
+            .map(|i| is_word(dict.unit(i)))
+            .collect();
+        // Training: pairs of units seen, successors (words) of each unit.
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut pairs: HashMap<u64, u32> = HashMap::new();
+        for item in prefetch(&used) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            let ids = dict.stream(&text, st.keep);
+            for w in ids.windows(2) {
+                if let [Some(a), Some(b)] = *w {
+                    let key = u64::from(a) << 32 | u64::from(b);
+                    seen.insert(key);
+                    if is_cand[b as usize] {
+                        *pairs.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut list: Vec<(u32, u32, u32)> = pairs
+            .into_iter()
+            .map(|(k, c)| ((k >> 32) as u32, c, k as u32))
+            .collect();
+        list.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
+        let mut succ: Vec<Vec<u32>> = vec![Vec::new(); dict.len()];
+        for (a, _, b) in list {
+            if succ[a as usize].len() < NEAREST {
+                succ[a as usize].push(b);
+            }
+        }
+        let valid: Vec<&Work> = all
+            .iter()
+            .filter(|w| bench::split(w.bucket) == "validation")
+            .collect();
+        let mut samples: Vec<Sample> = Vec::new();
+        for item in prefetch(&valid) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            let ids = dict.stream(&text, st.keep);
+            for w in ids.windows(4) {
+                if let [Some(a), Some(b), Some(c), Some(t)] = *w {
+                    if is_cand[t as usize] {
+                        samples.push([a, b, c, t]);
+                    }
+                }
+            }
+        }
+        let index: Vec<Block> = (0..dict.len() as u32)
+            .map(|i| learner.index(i).unwrap_or(Block::ZERO))
+            .collect();
+        out.push_str(&predict_measure(
+            &index, &sigs, &cands, &samples, &seen, &succ,
+        ));
     }
     if let Some(path) = &s.out {
         let text = signatures_text(st, dict, &sigs, &cands);
@@ -581,12 +1032,16 @@ mod tests {
             near: vec!["king".into(), "nowhere".into()],
             gold: Some(gold),
             vsa: true,
+            predict: true,
+            concepts: true,
         };
         let out = run(&dir, &s).unwrap();
         assert!(out.contains("near king"), "{out}");
         assert!(out.contains("near nowhere: not in the dictionary"), "{out}");
         assert!(out.contains("T6 (a) within language:"), "{out}");
         assert!(out.contains("random vectors, random groups"), "{out}");
+        assert!(out.contains("gate (≥ +2.0 points"), "{out}");
+        assert!(out.contains("descent at 1 digit"), "{out}");
         assert!(out.contains("times): queen 92"), "{out}");
         assert!(
             out.contains("missing (not in the dictionary): king/König"),

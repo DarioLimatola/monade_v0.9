@@ -44,7 +44,8 @@ USAGE
   monade-run bench   [--corpus C] --write-held FILE
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
                      [--keep all|nospace|words] [--center yes|no] [--near WORDS]
-                     [--gold FILE] [--out FILE] [--vsa yes|no]
+                     [--gold FILE] [--out FILE] [--vsa yes|no] [--predict yes|no]
+                     [--concepts yes|no]
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -120,6 +121,10 @@ USAGE
            digits, count, word)
            --vsa yes: test C of the neural plan: bundles of 8 words (roles + majority)
            read back, on random groups and on windows of the validation works
+           --predict yes: gate of plan P1: do the signatures of the words before predict the
+           word after (hit@8 by Hamming) better than frequency? With a permuted control
+           --concepts yes: the semantic octal address of the words (8 concepts, 64, 512):
+           the words of each concept, the gold pairs (--gold) and the descent
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
@@ -361,6 +366,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "gold",
                     "out",
                     "vsa",
+                    "predict",
+                    "concepts",
                 ],
                 0,
             )?;
@@ -841,6 +848,8 @@ fn words_command(a: &Args) -> Result<String, CliError> {
             .unwrap_or_default(),
         gold: a.flag("gold").map(PathBuf::from),
         vsa: yes_no(a, "vsa", false)?,
+        predict: yes_no(a, "predict", false)?,
+        concepts: yes_no(a, "concepts", false)?,
     };
     words::run(&corpus(a), &settings).map_err(CliError::Tool)
 }

@@ -38,6 +38,7 @@
 //! New in 0.9.12:
 //!
 //! - [`vsa`]: vectors of groups: up to 8 blocks joined by role and majority, the parts readable back.
+//! - [`concepts`]: the semantic octal address of the words: split by 8 on their signatures.
 //!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
@@ -46,6 +47,7 @@
 pub mod address;
 pub mod atom;
 pub mod coder;
+pub mod concepts;
 pub mod dict;
 pub mod mind;
 pub mod mix;
