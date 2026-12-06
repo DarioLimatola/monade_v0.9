@@ -2,6 +2,14 @@
 
 ## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
 
+- **Word format D34 replaces the v1 vector (`vector.rs`, `docs/spec/bits-v1.md`; Ludus v2
+  §04):** recursion in its own 3 bits, 5-bit polymorphic function (Logos: operator + 2-bit
+  mode), 8 true dimensions `D0 … D7`, value u32 LE. Point 0 is a concept; Logos, primitives,
+  memory addresses, scores and the author move to the kernel memory, outside the space: every
+  word is valid (the zero word reads as 8 atoms). Removed with v1: the reserved zone, the system
+  dimensions by `d3`, the v1 link. `structure.golden` checks the new golden word. The v1 vector
+  was never saved: no mind changes.
+
 - **Vectors of groups (`vsa.rs`, test C):** up to 8 blocks of 512 bits bound to 8 fixed roles
   (XOR) and joined by majority (a 9th fixed block breaks the ties of an even number), the parts
   read back by the nearest known block (Hamming). The same function joins groups into sentences

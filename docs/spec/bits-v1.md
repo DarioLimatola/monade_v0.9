@@ -1,6 +1,9 @@
 # Bit formats, version 1 (structure v8)
 
 All values are fixed forever: a change is a new format, never an edit of this one.
+2026-12-06: the word and the dimensional vector are now format **D34** (Ludus v2 §04), which
+replaced the v1 vector (24-bit address with `d0` = recursion, 8-bit function, reserved zone
+`d1 = d2 = 0`). The v1 vector was never saved in a mind, so nothing on disk changes.
 Bits are numbered MSB-first inside a byte (bit 7 is the first).
 
 ## Every structure
@@ -51,61 +54,80 @@ its first sighting after the deletion, only at the second (the doorkeeper's rule
 (Until 0.9.6 sleep took 1 from every score and deleted the links reaching 0; T10 measured it
 harmful and 0.9.7 replaced it with the rule above.)
 
-## Word (r = 1), read by its first 3 bits
+## Word, format D34 — why
 
-| Bytes | Reading |
-|---|---|
-| all `00` | point 0, the void |
-| first 3 bits `000` | tensor of 8 atoms (metadata: 8 scores) |
-| first 3 bits `001` | dimensional vector |
-| other | error (reserved) |
+The v1 vector spent digit `d0` of the 24-bit address on the recursion, leaving 7 coordinates. D34 moves
+the recursion to its own 3 bits: **8 true dimensions `D0 … D7` plus the recursion `r`**.
 
-## Dimensional vector
+## Dimensional vector (r = 1–7)
 
 ```
-byte 0 1 2                 | 3        | 4 5 6 7
-     address, 24 bits, BE  | function | value, u32 LE
+byte 0          | byte 1 2 3                         | byte 4 5 6 7
+r[7:5] | F[4:0] | D0 D1 … D7 (3 bits each, MSB-first) | V, u32 little-endian
 ```
 
-Address = 8 octal digits `d0 … d7`; digit `dk` = bits `21-3k … 23-3k` of the 24-bit
-number; `d0` = recursion (1). Metadata: 64 bits, byte `k` = score of digit `dk`
-(0.8.0 uses byte 0 only).
-Council 24 (Proposed, not built): the 8 bytes of metadata become score, confidence, errors,
-age, use, cost, provenance, flags; see `docs/design/constitution.md`.
+- `r`: recursion 0–7, in the same 3 bits as every other structure; `Reading` decides by
+  the first 3 bits (`000` atoms, `001`–`111` vector).
+- `D0 … D7`: 8 octal coordinates, unsigned 0–7; 8^8 = 16 777 216 positions per level.
+  Coordinates, object identity, composition path and memory address are distinct things.
+- `F`: 5-bit function. **Polymorphic**: its meaning is chosen by the address (dimension) and by
+  `r`, as in v1 the address chose how bytes 3–7 are read. There is no global meaning of `F`.
+- `V`: 32-bit value (quantity, mask, code point, handle…), read according to the address.
 
-Reserved zone: `d1 = 0` and `d2 = 0`; `d3` chooses the system dimension:
+Golden (packing only): r = 1, F = 27, all coordinates 0, V = 0xFF → `3B 00 00 00 FF 00 00 00`.
 
-| d3 | Dimension | Bytes 3–7 |
+## Point 0 and the kernel memory (decided by the author, 2026-12-06)
+
+Point 0 is a concept outside the dimensional structure, not a word. The procedural rules and the
+foundations of the system live in a **kernel memory outside the dimensional space**, read-only
+for the mind and reached by the kernel (and by the mind through `CALL`), not by coordinates.
+
+So every one of the 2^64 words is a valid word of the space: no reserved zone inside it, no
+collision with atoms, no check at write. The zero word is an ordinary word (at r = 0, 8 atoms
+`00`). "Void" in the arenas (score 0 = deleted, empty slot) is a convention of storage and is
+not affected.
+
+Reading by the first 3 bits: `000` tensor of 8 atoms (as v1); `001`–`111` dimensional vector
+of recursion r.
+
+## Where the v1 system dimensions go
+
+| v1 `d3` | Dimension | D34 |
 |---|---|---|
-| 0 | input (UTF-8) | function; value = code point; `d4…d7` = position 0–4095 |
-| 1 | Logos | byte 3 = operator (3 bits) + local argument (5 bits); value = constant or mask |
-| 2 | links | — |
-| 3 | abstraction | value 1–8 |
-| 4 | memory addresses | value = arena index |
-| 5 | scores and metadata | — |
-| 6 | order and time | — |
-| 7 | reserved for the author | — |
+| 0 | input | ordinary dimension of the space |
+| 1 | Logos (programs, primitives) | kernel memory |
+| 2 | links | ordinary dimension of the space |
+| 3 | abstraction | ordinary dimension of the space |
+| 4 | memory addresses (handle table) | kernel memory |
+| 5 | scores and metadata | kernel memory (metadata stay separate from the word) |
+| 6 | order and time | ordinary dimension of the space |
+| 7 | the author | kernel memory |
 
-Council 24 (Proposed): `d3 = 0` has 8 channels (0 text, 1 self-perception, 2–6 worlds,
-7 the constitution, read only); `d3 = 7` is the dialogue with the author (proposals,
-append-only). See `docs/design/constitution.md`.
+An ordinary dimension has no fixed bits: which axes and coordinates it takes is assigned (or
+learned) and recorded, as any other dimension; the specification does not fix them.
 
-Logos operators: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE · 5 MATCH · 6 AND · 7 CALL.
+## Logos (in the kernel memory)
 
-## Link (8 bytes)
+`F = opcode[4:2] | mode[1:0]`. Opcodes as v1: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE ·
+5 MATCH · 6 AND · 7 CALL. The meaning of `mode` is defined per opcode (table still open).
+Arguments wider than a mode go in `V`, an operand pool or following words, counted in the cost.
+Elsewhere `F` is polymorphic (by
+dimension and r): opcode | mode is the reading of Logos only.
 
-`start` 3 bytes (also the address of its container: a check) · `arrival` 3 bytes ·
-`quantity` u16 LE. A link is a child of its start dimension.
+## Link
 
-## Golden vectors (tested in `atom.rs`, `vector.rs` and by `check`)
+Open. Candidate: a link is a vector in the links dimension of its container (r implicit from the
+container), with the arrival as a fixed 32-bit handle in `V` (decision on pointers, 2026-12-01).
+The v1 link (start 3 B, arrival 3 B, quantity u16) is removed with the v1 vector.
+
+## Golden words (tested in `atom.rs`, `vector.rs` and by `check`)
 
 | Value | Bytes |
 |---|---|
 | atom AND 3 | `03` |
 | atom NOT 5 | `1D` |
-| point 0 | `00 00 00 00 00 00 00 00` |
-| input 'a', position 0, function 0 | `20 00 00 00 61 00 00 00` |
-| Logos AND, argument 3, value 0xFF (address 0x201000) | `20 10 00 C3 FF 00 00 00` |
+| the zero word | `00 00 00 00 00 00 00 00` = 8 atoms AND 0 (not point 0) |
+| r 1, Logos AND mode 3 (F = 27), coordinates 0, V 0xFF | `3B 00 00 00 FF 00 00 00` |
 
 ## The mind on disk (0.9.8)
 

@@ -11,7 +11,7 @@ use monade_core::size::{Arena, Size};
 use monade_core::space::Space;
 use monade_core::specs::{Specs, SEED_KEY};
 use monade_core::tally::{Tally, WEIGHTS};
-use monade_core::vector::{LogosOp, Reading, Vector};
+use monade_core::vector::{self, logos_function, LogosOp, Reading, Vector};
 use monade_core::word::{self, Word};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1386,25 +1386,24 @@ fn structure_golden(_: &mut Inputs, _: &Path) -> Draft {
     let mut d = Draft::new(
         "structure.golden",
         "structure",
-        "The atom, point 0, the input vector and the Logos vector have their fixed bytes.",
+        "The atoms, the zero word and a Logos vector of format D34 have their fixed bytes.",
     );
     d.explain(
-        "The formats of structure v8 are the contract between every version: an atom, a word and a vector must be written and read the same way forever.",
-        "Five values are encoded and compared byte by byte with the golden bytes of the specification; each is read back and must give the same value.",
+        "The formats are the contract between every version: an atom, a word and a vector must be written and read the same way forever.",
+        "Four values are encoded and compared byte by byte with the golden bytes of the specification; each is read back and must give the same value. The zero word must read as 8 atoms: point 0 is outside the space.",
     );
     let and3 = Atom::new(Logic::And, 3).map(Atom::byte);
     let not5 = Atom::new(Logic::Not, 5).map(Atom::byte);
-    let input = Vector::input(0, 0, 'a').map(|v| v.to_bytes());
-    let logos = Vector::logos(LogosOp::And, 3, 0xff).map(|v| v.to_bytes());
-    let void = Reading::of([0; 8]);
+    let logos = logos_function(LogosOp::And, 3)
+        .and_then(|f| Vector::new(1, f, vector::Address::ZERO, 0xff));
+    let bytes = logos.map(|v| v.to_bytes());
     let ok = and3 == Ok(0x03)
         && not5 == Ok(0x1d)
-        && input == Ok([0x20, 0, 0, 0, 0x61, 0, 0, 0])
-        && logos == Ok([0x20, 0x10, 0x00, 0xc3, 0xff, 0, 0, 0])
-        && void == Ok(Reading::Void)
-        && input.is_ok_and(|b| matches!(Reading::of(b), Ok(Reading::Vector(_))));
+        && bytes == Ok([0x3b, 0, 0, 0, 0xff, 0, 0, 0])
+        && bytes.is_ok_and(|b| matches!(Reading::of(b), Ok(Reading::Vector(x)) if Ok(x) == logos))
+        && matches!(Reading::of([0; 8]), Ok(Reading::Atoms(_)));
     d.passed = ok;
-    d.result = "atom AND 3 = 03 · atom NOT 5 = 1D · point 0 = 00×8 · input 'a' = 20 00 00 00 61 00 00 00 · Logos AND 3 FF = 20 10 00 C3 FF 00 00 00".into();
+    d.result = "atom AND 3 = 03 · atom NOT 5 = 1D · zero word = 8 atoms · Logos AND mode 3, r 1, coordinates 0, V FF = 3B 00 00 00 FF 00 00 00".into();
     d.expected = "the same bytes".into();
     d
 }

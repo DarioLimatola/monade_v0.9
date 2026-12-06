@@ -56,7 +56,7 @@ similar.
 - **Versioned.** Every split that moves elements gives a new address version; the old address
   keeps a **forwarding pointer** to the new one (as for executable concepts in `grammar.md`), so
   nothing that refers to an element is lost when the axes change.
-- (Proposed) The reserved zone (`d1 = d2 = 0`) and the system dimensions of `d3` keep their
+- (**D34 (2026-12-06):** no reserved zone in the space, see `docs/spec/bits-v1.md`.) (Proposed) The reserved zone (`d1 = d2 = 0`) and the system dimensions of `d3` keep their
   fixed meaning; learned digits live in the constructible space.
 
 ## 3. The mixer is the gate

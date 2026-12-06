@@ -17,7 +17,7 @@
 //! New in 0.8.0 (structure v8):
 //!
 //! - [`atom`]: the atom (recursion 0), the synapse; the tensor of 8 atoms; the input gates.
-//! - [`vector`]: the dimensional vector (recursion 1): 24-bit address, function, value; the reserved zone; links.
+//! - [`vector`]: the dimensional vector, format D34 (2026-12-06): recursion 3 bits, function 5, 8 coordinates, value.
 //! - [`score`]: the score byte (255 reserved and unused, 2–254 strength, 1 the weakest, 0 deleted).
 //! - [`scars`]: what was explored and deleted, in a Bloom filter.
 //! - [`mix`]: the fixed hasher of the tables and the integer logarithm.

@@ -76,8 +76,8 @@ crates/
     src/address.rs    octal address of 0.6.5 (root + base-8 path, Morton point)
     src/tally.rs      counters per bit (i8, saturating)
     src/atom.rs       v8: the atom (synapse), Tensor8, input gates, character classes
-    src/vector.rs     v8: the word readings (void, 8 atoms, vector), Address (24 bits,
-                      8 octal digits), reserved zone, Logos, Link
+    src/vector.rs     D34: the word readings (8 atoms, vector r 1-7), Address (24 bits,
+                      8 coordinates D0..D7), function 5 bits, Logos opcode | mode
     src/score.rs      v8: the score byte (255 reserved, unused … 0 deleted)
     src/scars.rs      v8: Bloom filter of deletions, two generations
     src/mix.rs        fixed hasher for the tables, log2 in Q16
@@ -178,7 +178,8 @@ prereg/               pre-registered experiments (v0.8-cycle.md, v0.9.7.md)
   structure begins with 3 bits of recursion; relation always 1:8. Atom = 1 byte
   (`000 | logic | quantity`) + 1 byte score. Vector = address 3 bytes BE (digit
   `dk` = bits `21-3k..23-3k`), function 1 byte, value u32 LE. Polymorphism by
-  address; reserved zone `d1 = d2 = 0`; input at `d3 = 0`, Logos at `d3 = 1`.
+  address; reserved zone `d1 = d2 = 0`; input at `d3 = 0`, Logos at `d3 = 1`. Replaced 2026-12-06
+  by format D34 in `vector.rs`: r 3 bits | F 5 | D0..D7 | V; no reserved zone in the space.
 - **The mind of 0.9.7 (Built):** a counting, PPM-like model. Units are tokens of at most
   8 characters; the context is the last 8 units (words and separators), not yet 8 words;
   abstraction planes above the unit (word, concept …) are not built yet. Contexts in a

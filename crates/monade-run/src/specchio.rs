@@ -544,7 +544,7 @@ pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;paddi
 <label>training MB (empty: all)</label><input class="small" id="limit">
 <button class="go" onclick="job('bench',[v('corpus'),v('sleep'),v('near'),v('limit')].join('\n'))">Start</button></div></section>
 
-<section id="checks"><p class="what">The 18 checks: the foundations of 0.6.5, the formats of structure v8, the determinism of the mind. Each run is saved in runs\.</p>
+<section id="checks"><p class="what">The 18 checks: the foundations of 0.6.5, the formats of structure v8 and D34, the determinism of the mind. Each run is saved in runs\.</p>
 <div class="row"><button class="go" onclick="post('check','','o-checks')">Run the checks</button></div><pre id="o-checks"></pre></section>
 
 <section id="found"><p class="what">Point 0 and the specifications (read-only here; only the author writes them, with monade-run).</p>

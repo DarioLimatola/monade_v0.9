@@ -30,10 +30,13 @@ byte format is unchanged; nothing sets it.)
 ## 3. Protection
 
 Protection is dimensional: a write to the reserved zone is refused by the kernel.
+**D34 (2026-12-06):** protection is by place: the constitution, Logos, the primitives, memory addresses, scores and
+the dialogue with the author live in the kernel memory, outside the dimensional space, read-only for
+the mind (`docs/spec/bits-v1.md`). The `d3` references below are the old v1 zone.
 
 ## 4. The function byte and the metadata
 
-- **Function byte** = 3-bit Logos operator + 5-bit argument, in every dimension. A new function
+- **Function byte** = 3-bit Logos operator + 5-bit argument, in every dimension (**D34 (2026-12-06):** 5-bit function, polymorphic; in Logos 3-bit operator + 2-bit mode). A new function
   is a program, reached by `CALL`.
 - **Metadata of a vector**, 8 bytes: score, confidence, errors, age, use, cost, provenance, flags.
   Composites compute theirs on demand (not stored).

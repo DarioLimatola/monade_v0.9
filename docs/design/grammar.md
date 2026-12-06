@@ -60,5 +60,6 @@ features instead of hashes, and the mixer as the gate of every plane, concept an
 - `CALL` may be conditional.
 - **Decided:** programs are pre-decoded into an array of Rust operations before they run.
 - A static verifier checks every program before it runs.
-- Primitives are `CALL`s into a reserved range: `d3 = 1`, `d4 = 7`.
+- Primitives are `CALL`s into a reserved range: `d3 = 1`, `d4 = 7`. **D34 (2026-12-06):** Logos and the primitives live in the
+  kernel memory, outside the space; the instruction is 3-bit operator + 2-bit mode (`docs/spec/bits-v1.md`).
 - Programs written by the author start at prior score 128.
