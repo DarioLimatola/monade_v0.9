@@ -250,6 +250,62 @@ pub struct Mind {
     see: See,
     mixer: Mixer,
     mixed: bool,
+    words: bool,
+    window: Words,
+}
+
+/// The attention window over words (0.9.12, [`Mind::set_words`]): the last words read,
+/// skipping the units between them, and the unit after the last word if it was not a word.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Words {
+    /// The last [`WORDS_KEPT`] words (ids; `u32::MAX` for a unit not yet in the dictionary).
+    last: Vec<u32>,
+    /// The last unit if it was not a word (a space, a sign), else [`AFTER_WORD`].
+    tail: u32,
+    /// Words skipped before the window (0; the control of the bench: 8, a window of words
+    /// as frequent but not the last ones read).
+    lag: usize,
+}
+
+/// The words kept by the window: the longest word context.
+const WORDS_KEPT: usize = crate::mixer::WORD_ORDERS + 1;
+/// The tail of a window whose last unit is a word.
+const AFTER_WORD: u32 = u32::MAX - 1;
+
+/// Whether a unit is (a piece of) a word: a run of letters and digits.
+fn is_word_unit(unit: &str) -> bool {
+    unit.chars().next().is_some_and(char::is_alphanumeric)
+}
+
+impl Words {
+    fn push(&mut self, id: u32, word: bool) {
+        if word {
+            self.last.push(id);
+            if self.last.len() > WORDS_KEPT + self.lag {
+                self.last.remove(0);
+            }
+            self.tail = AFTER_WORD;
+        } else {
+            self.tail = id;
+        }
+    }
+
+    /// The keys of the contexts of the last 2, 3 and 4 words with the tail, as orders
+    /// `ORDERS …` of the mixer (bound by permutation and XOR, apart from the unit contexts).
+    fn keys(&self) -> impl Iterator<Item = (i8, u64)> + '_ {
+        let t = unit_vector(self.tail).rotate_left(29);
+        let lag = self.lag;
+        (2..=WORDS_KEPT)
+            .filter(move |&k| self.last.len() >= k + lag)
+            .map(move |k| {
+                let mut acc = t;
+                for (i, &id) in self.last.iter().rev().skip(lag).take(k).enumerate() {
+                    acc ^= unit_vector(id).rotate_left((11 * i + 3) as u32);
+                }
+                let key = mix64(acc ^ (k as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
+                ((crate::mixer::ORDERS + k - 2) as i8, key)
+            })
+    }
 }
 
 /// The table of a new mind made with [`Mind::new`]: 4 MB (tests, small texts).
@@ -354,7 +410,37 @@ impl Mind {
             see: See::new(),
             mixer: Mixer::new(),
             mixed: false,
+            words: false,
+            window: Words::default(),
         }
+    }
+
+    /// Adds the attention window over words (0.9.12): the contexts of the last 2, 3 and 4
+    /// words, skipping spaces and signs, learned in the table and mixed by the octal mixer
+    /// ([`crate::mixer::WORD_ORDERS`]). Only with the mixer. Not saved (nor is the window);
+    /// encoder and decoder must agree.
+    pub fn set_words(&mut self, on: bool) {
+        self.words = on;
+    }
+
+    /// The control of the window over words: the window skips the last `lag` words (0: the
+    /// window itself). Not saved.
+    pub fn set_words_lag(&mut self, lag: usize) {
+        self.window.lag = lag;
+    }
+
+    /// Whether the attention window over words is on ([`Mind::set_words`]).
+    pub fn words(&self) -> bool {
+        self.words
+    }
+
+    /// The chain of the mixer: [`Mind::chain`] and, with the window over words, its contexts.
+    fn chain_mixed(&self, history: &[u32], window: &Words) -> Vec<(i8, u64)> {
+        let mut chain = self.chain(history);
+        if self.mixed && self.words {
+            chain.extend(window.keys());
+        }
+        chain
     }
 
     /// Codes with the octal mixer ([`crate::mixer`], 0.9.8) instead of the vote with escapes.
@@ -440,11 +526,12 @@ impl Mind {
         let Vote { mut ex, mut view } = Vote::default();
         let mut own = None;
         let mut trace = Vec::new();
+        let mut window = self.window.clone();
         for unit in units(text) {
             r.chars += unit.chars().count() as u64;
             r.units += 1;
             let id = self.units.get(unit);
-            let chain = self.chain(&history);
+            let chain = self.chain_mixed(&history, &window);
             if id.is_some() && self.first_choice(&chain).map(|f| f.1) == id {
                 r.hits += 1;
             }
@@ -463,6 +550,9 @@ impl Mind {
                 history.push(id.unwrap_or(u32::MAX));
                 if history.len() > MAX_ORDER {
                     history.remove(0);
+                }
+                if self.words {
+                    window.push(id.unwrap_or(u32::MAX), is_word_unit(unit));
                 }
                 continue;
             }
@@ -500,6 +590,66 @@ impl Mind {
             history.push(id.unwrap_or(u32::MAX));
             if history.len() > MAX_ORDER {
                 history.remove(0);
+            }
+        }
+        r
+    }
+
+    /// Teaches the octal mixer on a text with everything else frozen (0.9.12, the mixer in
+    /// training): each unit is coded as [`Mind::measure_frozen`] codes it, then only the mixer
+    /// learns from its decisions; the dictionary, the contexts, the spelling and the history do
+    /// not change. Bulk learning does not teach the mixer ([`Mind::learn_bulk`]): calling this on
+    /// the start of each work before learning it in bulk teaches the mixer in the very regime
+    /// of the frozen measure (a work the trained mind has not read). Returns the measure of the
+    /// text, as frozen. Without the mixer it only measures.
+    ///
+    /// ```
+    /// use monade_core::mind::Mind;
+    /// let text = "the cat and the dog and the cat and the dog ".repeat(8);
+    /// let mut m = Mind::new();
+    /// m.set_mixer(true);
+    /// m.learn_bulk(&text);
+    /// let before = m.measure_frozen(&text);
+    /// m.tune_mixer(&text);
+    /// m.tune_mixer(&text);
+    /// assert!(m.measure_frozen(&text).cost_q16 < before.cost_q16);
+    /// ```
+    pub fn tune_mixer(&mut self, text: &str) -> Reading {
+        if !self.mixed {
+            return self.measure_frozen(text);
+        }
+        let mut r = Reading::default();
+        let mut history = self.history.clone();
+        let mut window = self.window.clone();
+        let trie = Trie::build(&self.counts);
+        let mut trace = Vec::new();
+        for unit in units(text) {
+            r.chars += unit.chars().count() as u64;
+            r.units += 1;
+            let id = self.units.get(unit);
+            let chain = self.chain_mixed(&history, &window);
+            let mut m = Measure(0);
+            trace.clear();
+            self.mixer.code(
+                &trie,
+                &self.contexts,
+                &chain,
+                id,
+                &mut Io::Put(&mut m),
+                &mut trace,
+            );
+            self.mixer.learn(&trace, id.is_none());
+            r.cost_q16 += m.0;
+            if id.is_none() {
+                r.cost_q16 += self.spelling.spell_frozen(unit);
+                r.novel += 1;
+            }
+            history.push(id.unwrap_or(u32::MAX));
+            if history.len() > MAX_ORDER {
+                history.remove(0);
+            }
+            if self.words {
+                window.push(id.unwrap_or(u32::MAX), is_word_unit(unit));
             }
         }
         r
@@ -590,7 +740,7 @@ impl Mind {
             ..Reading::default()
         };
         let id = self.units.get(unit);
-        let chain = self.chain(&self.history);
+        let chain = self.chain_mixed(&self.history, &self.window);
         let first = self.first_choice(&chain);
         if id.is_some() && first.map(|f| f.1) == id {
             r.hits = 1;
@@ -656,7 +806,7 @@ impl Mind {
     /// Decodes one unit: the same vote as [`Mind::step`], read from the coder.
     fn decode_unit(&mut self, dec: &mut Decoder<'_>, vote: &mut Vote) -> Result<String, MindError> {
         let corrupt = || MindError("coded text is corrupt".into());
-        let chain = self.chain(&self.history);
+        let chain = self.chain_mixed(&self.history, &self.window);
         let first = self.first_choice(&chain);
         if self.mixed {
             let io = &mut Io::Get(dec);
@@ -772,6 +922,9 @@ impl Mind {
         self.history.push(id);
         if self.history.len() > MAX_ORDER {
             self.history.remove(0);
+        }
+        if self.words {
+            self.window.push(id, is_word_unit(unit));
         }
     }
 
@@ -1009,10 +1162,18 @@ impl Mind {
                 let key = context_key(&self.history, order);
                 obs.push((key, id, init));
             }
+            if self.words && self.mixed {
+                for (_, key) in self.window.keys() {
+                    obs.push((key, id, init));
+                }
+            }
             self.remember_near();
             self.history.push(id);
             if self.history.len() > MAX_ORDER {
                 self.history.remove(0);
+            }
+            if self.words {
+                self.window.push(id, is_word_unit(unit));
             }
             if obs.len() >= 1 << 22 {
                 flush(self, &mut obs);
@@ -1664,6 +1825,39 @@ mod tests {
             arenas_but(&a, &["see", "state"]),
             arenas_but(&b, &["see", "state"])
         );
+    }
+
+    /// The window over words (0.9.12): encoder and decoder agree; bulk learning puts the
+    /// same contexts in the table as reading (off, the golden checks of the mixer hold).
+    #[test]
+    fn the_window_over_words_codes_and_learns_alike() {
+        let text = format!("{TEXT} {TEXT}, e poi ancora: {TEXT}");
+        let on = |m: &mut Mind| {
+            m.set_mixer(true);
+            m.set_words(true);
+        };
+        let mut e = Mind::new();
+        on(&mut e);
+        let (bytes, _) = e.encode(&text);
+        let mut d = Mind::new();
+        on(&mut d);
+        assert_eq!(d.decode(&bytes).unwrap(), text);
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        on(&mut a);
+        on(&mut b);
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert_eq!(
+            arenas_but(&a, &["see", "state", "mixer"]),
+            arenas_but(&b, &["see", "state", "mixer"])
+        );
+        assert_eq!(a.window, b.window);
+        // The control: the window adds contexts to the table.
+        let mut c = Mind::new();
+        c.set_mixer(true);
+        c.read(&text);
+        assert!(a.contexts.occupied() > c.contexts.occupied());
     }
 
     /// The arenas of a mind, without those named.

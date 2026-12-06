@@ -35,6 +35,11 @@
 //!
 //! - [`signature`]: word signatures (plane 3 at recursion 2): 512 bits learned by random indexing.
 //!
+//! New in 0.9.12:
+//!
+//! - [`vsa`]: vectors of groups: up to 8 blocks joined by role and majority, the parts readable back.
+//! - [`concepts`]: the semantic octal address of the words: split by 8 on their signatures.
+//!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
 #![forbid(unsafe_code)]
@@ -42,6 +47,7 @@
 pub mod address;
 pub mod atom;
 pub mod coder;
+pub mod concepts;
 pub mod dict;
 pub mod mind;
 pub mod mix;
@@ -59,6 +65,7 @@ pub mod spelling;
 pub mod table;
 pub mod tally;
 pub mod vector;
+pub mod vsa;
 pub mod word;
 
 #[cfg(any(test, feature = "oracle"))]

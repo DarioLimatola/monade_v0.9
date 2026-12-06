@@ -48,10 +48,15 @@ use std::io::{self, Read, Write};
 
 /// Orders 0 (the dictionary) to 8.
 pub const ORDERS: usize = MAX_ORDER + 1;
+/// Contexts of the last 2, 3 and 4 words (0.9.12, the attention window over words,
+/// [`crate::mind::Mind::set_words`]): more inputs of the same decisions, after the orders.
+pub const WORD_ORDERS: usize = 3;
+/// The contexts that give inputs: the orders 0 … 8, then the word contexts.
+pub const SLOTS: usize = ORDERS + WORD_ORDERS;
 /// Inputs given by the planes above the units (none yet: the hook of grammar rule 7).
 pub const PLANES: usize = 0;
 /// Inputs of one decision: per order an adaptive map and a direct estimate, the planes, a bias.
-pub const INPUTS: usize = 2 * ORDERS + PLANES + 1;
+pub const INPUTS: usize = 2 * SLOTS + PLANES + 1;
 /// Classes of the decision number in the maps of the digits.
 const CLASSES: usize = 16;
 /// The count limit of the adaptive maps (their rate falls to 1/limit).
@@ -68,12 +73,12 @@ const APM_RATE: i32 = 7;
 const SETS1: usize = ORDERS * 8;
 const SETS2: usize = ORDERS * 16;
 const SETS_FLAG: usize = ORDERS * 2;
-const MAP_DIGITS: usize = ORDERS * CLASSES * 2 * 256;
-const MAP_FLAG: usize = ORDERS * 2 * 256;
+const MAP_DIGITS: usize = SLOTS * CLASSES * 2 * 256;
+const MAP_FLAG: usize = SLOTS * 2 * 256;
 /// The bits of a tag.
 const TAG_BITS: usize = 64;
 /// Version of the saved arena.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Squash: the logistic of `d / 256`, as a 12-bit probability (`1 … 4095`, table and
 /// interpolation, integers only).
@@ -286,7 +291,7 @@ impl Weights {
             s += i64::from(x[i]) * i64::from(w[i]) + i64::from(x[i + 1]) * i64::from(w[i + 1]);
             m &= m - 1;
         }
-        for i in 2 * ORDERS..INPUTS {
+        for i in 2 * SLOTS..INPUTS {
             s += i64::from(x[i]) * i64::from(w[i]);
         }
         (s >> 16).clamp(-2047, 2047) as i32
@@ -305,7 +310,7 @@ impl Weights {
             step(&mut w[i + 1], x[i + 1]);
             m &= m - 1;
         }
-        for i in 2 * ORDERS..INPUTS {
+        for i in 2 * SLOTS..INPUTS {
             step(&mut w[i], x[i]);
         }
     }
@@ -491,7 +496,7 @@ pub(crate) struct Decision {
     y: u8,
     x: [i16; INPUTS],
     mask: u16,
-    cells: [u32; ORDERS],
+    cells: [u32; SLOTS],
     s1: u16,
     s2: u16,
     d1: i32,
@@ -502,7 +507,7 @@ pub(crate) struct Decision {
 const NONE: u32 = u32::MAX;
 
 /// The orders that gave inputs (their map cell is set).
-fn mask_of(cells: &[u32; ORDERS]) -> u16 {
+fn mask_of(cells: &[u32; SLOTS]) -> u16 {
     cells
         .iter()
         .enumerate()
@@ -628,7 +633,7 @@ impl Mixer {
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
     ) -> Option<u32> {
-        let mut branch: [Option<Branch>; ORDERS] = [None; ORDERS];
+        let mut branch: [Option<Branch>; SLOTS] = [None; SLOTS];
         for &(order, key) in chain {
             if order >= 1 {
                 branch[order as usize] = table.branch(key);
@@ -644,14 +649,14 @@ impl Mixer {
     /// The flag: a new unit (1) or a known one (0).
     fn flag_bit(
         &self,
-        branch: &[Option<Branch>; ORDERS],
+        branch: &[Option<Branch>; SLOTS],
         root: Node,
         novel: bool,
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
     ) -> u8 {
         let mut x = [0i16; INPUTS];
-        let mut cells = [NONE; ORDERS];
+        let mut cells = [NONE; SLOTS];
         let pn = usize::from(self.prev_novel);
         let mut top = 0;
         for (o, b) in branch.iter().enumerate() {
@@ -661,7 +666,9 @@ impl Mixer {
             cells[o] = cell as u32;
             x[2 * o] = st(self.flag.p(cell));
             x[2 * o + 1] = st((((d + 1) << 12) / (t + d + 2)) as i32);
-            top = o;
+            if o < ORDERS {
+                top = o;
+            }
         }
         let (v, t) = (u64::from(root.distinct), root.count);
         let cell = pn * 256 + bucket(v >> 6);
@@ -695,7 +702,7 @@ impl Mixer {
         &self,
         trie: &Trie,
         table: &Table,
-        branch: &mut [Option<Branch>; ORDERS],
+        branch: &mut [Option<Branch>; SLOTS],
         g: u64,
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
@@ -716,7 +723,7 @@ impl Mixer {
             let y = if e0 || e1 {
                 u8::from(e0)
             } else {
-                let mut counts = [(0u64, 0u64, false); ORDERS];
+                let mut counts = [(0u64, 0u64, false); SLOTS];
                 counts[0] = (c0.count, c1.count, false);
                 let mut top = 0;
                 for (o, slot) in branch.iter_mut().enumerate().skip(1) {
@@ -727,7 +734,9 @@ impl Mixer {
                         continue;
                     }
                     counts[o] = (n0, n1, single);
-                    top = o;
+                    if o < ORDERS {
+                        top = o;
+                    }
                 }
                 let p = self.decision(&counts, branch, top, k, j, prefix, trace);
                 k += 1;
@@ -756,8 +765,8 @@ impl Mixer {
     #[allow(clippy::too_many_arguments)]
     fn decision(
         &self,
-        counts: &[(u64, u64, bool); ORDERS],
-        branch: &[Option<Branch>; ORDERS],
+        counts: &[(u64, u64, bool); SLOTS],
+        branch: &[Option<Branch>; SLOTS],
         top: usize,
         k: usize,
         j: usize,
@@ -765,9 +774,9 @@ impl Mixer {
         trace: &mut Vec<Decision>,
     ) -> i32 {
         let mut x = [0i16; INPUTS];
-        let mut cells = [NONE; ORDERS];
+        let mut cells = [NONE; SLOTS];
         let kc = k.min(CLASSES - 1);
-        for o in 0..ORDERS {
+        for o in 0..SLOTS {
             if o > 0 && branch[o].is_none() {
                 continue;
             }
@@ -804,7 +813,7 @@ impl Mixer {
     }
 
     /// The hook of the planes above the units (grammar rule 7): each fills its slot of
-    /// `x[2 * ORDERS ..]` with its stretched probability that bit `j` of the unit's tag is 1,
+    /// `x[2 * SLOTS ..]` with its stretched probability that bit `j` of the unit's tag is 1,
     /// given the bits `prefix` read so far. No plane yet.
     fn planes(&self, x: &mut [i16; INPUTS], j: usize, prefix: u64) {
         let _ = (x, j, prefix);

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
+
+- **Vectors of groups (`vsa.rs`, test C):** up to 8 blocks of 512 bits bound to 8 fixed roles
+  (XOR) and joined by majority (a 9th fixed block breaks the ties of an even number), the parts
+  read back by the nearest known block (Hamming). The same function joins groups into sentences
+  (recursion 1 : 8). Oracle + property tests. `monade-run words --vsa yes` measures it on the
+  validation works, with thresholds fixed before the run. Not used by prediction.
+- **Window over words (test A, `--words yes|no|control` in bench, default no):** the contexts
+  of the last 2, 3, 4 words (spaces and signs skipped, with the unit after the last word), in
+  the same table, as 3 more inputs of the octal mixer (`mixer::WORD_ORDERS`). `control`: the
+  window skips the last 8 words. The arena `mixer` grows (version 2): minds saved before are
+  refused. Off, the codes are unchanged (golden checks).
+- **The mixer learns in training (`Mind::tune_mixer`, bench `--tune-mixer KB`, default 0):**
+  before each training work is learned in bulk, the mixer learns on its first KB, coded by the
+  mind as it is (frozen: the regime of the frozen-global measure); nothing else changes.
+- **Gate of plan P1 (`monade-run words --predict yes`):** do the signatures of the words before
+  (turned back by their position, order 1 and majority of order 3) rank the word after among
+  the 8 nearest index vectors more often than its frequency? Groups: pair of the two words
+  before seen or never seen in training; baseline of exact successors (information only);
+  control with permuted signatures. Thresholds fixed in the code before the run. Measure only.
+- **Concepts ordered by meaning (`concepts.rs`, `monade-run words --concepts yes`):** the
+  semantic octal address of the words: split into 8 by the Hamming distance of their signatures
+  (centres far apart, then majority rounds), each group again into 8, 3 levels (8, 64, 512
+  concepts, 2 bytes per word; digit 0 the largest group). Measured: the words of each concept,
+  the gold pairs sharing a prefix against chance, the descent (bits saved on the concept of
+  the word after, given the concept of the word before) against permuted signatures. Not yet
+  used by prediction.
+
 ## 0.9.11 — unreleased (memory plan, clean save)
 
 0.9.9 (`tools/t11.ps1`, reference run and learn curve) had no entry; 0.9.10 is skipped.

@@ -39,12 +39,13 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--census yes]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--tune-mixer KB] [--census yes]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
                      [--keep all|nospace|words] [--center yes|no] [--near WORDS]
-                     [--gold FILE] [--out FILE]
+                     [--gold FILE] [--out FILE] [--vsa yes|no] [--predict yes|no]
+                     [--concepts yes|no]
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -118,6 +119,12 @@ USAGE
            --gold FILE: measures T6 (prereg/v0.9.8.md, gold list prereg/t6-pairs.txt);
            --out FILE: writes the signatures of the words (text, one per line: 128 hex
            digits, count, word)
+           --vsa yes: test C of the neural plan: bundles of 8 words (roles + majority)
+           read back, on random groups and on windows of the validation works
+           --predict yes: gate of plan P1: do the signatures of the words before predict the
+           word after (hit@8 by Hamming) better than frequency? With a permuted control
+           --concepts yes: the semantic octal address of the words (8 concepts, 64, 512):
+           the words of each concept, the gold pairs (--gold) and the descent
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
@@ -336,6 +343,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "mind",
                     "write-held",
                     "mixer",
+                    "words",
+                    "tune-mixer",
                     "memory-mb",
                     "census",
                 ],
@@ -356,6 +365,9 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "near",
                     "gold",
                     "out",
+                    "vsa",
+                    "predict",
+                    "concepts",
                 ],
                 0,
             )?;
@@ -780,6 +792,13 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             Some("off") => false,
             Some(_) => return Err(CliError::Usage("--mixer is on or off".into())),
         },
+        words: match a.flag("words") {
+            None | Some("no") => None,
+            Some("yes") => Some(0),
+            Some("control") => Some(8),
+            Some(_) => return Err(CliError::Usage("--words is yes, no or control".into())),
+        },
+        tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
     };
     bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
 }
@@ -828,6 +847,9 @@ fn words_command(a: &Args) -> Result<String, CliError> {
             })
             .unwrap_or_default(),
         gold: a.flag("gold").map(PathBuf::from),
+        vsa: yes_no(a, "vsa", false)?,
+        predict: yes_no(a, "predict", false)?,
+        concepts: yes_no(a, "concepts", false)?,
     };
     words::run(&corpus(a), &settings).map_err(CliError::Tool)
 }
