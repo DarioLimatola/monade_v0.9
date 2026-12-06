@@ -595,6 +595,66 @@ impl Mind {
         r
     }
 
+    /// Teaches the octal mixer on a text with everything else frozen (0.9.12, the mixer in
+    /// training): each unit is coded as [`Mind::measure_frozen`] codes it, then only the mixer
+    /// learns from its decisions; the dictionary, the contexts, the spelling and the history do
+    /// not change. Bulk learning does not teach the mixer ([`Mind::learn_bulk`]): calling this on
+    /// the start of each work before learning it in bulk teaches the mixer in the very regime
+    /// of the frozen measure (a work the trained mind has not read). Returns the measure of the
+    /// text, as frozen. Without the mixer it only measures.
+    ///
+    /// ```
+    /// use monade_core::mind::Mind;
+    /// let text = "the cat and the dog and the cat and the dog ".repeat(8);
+    /// let mut m = Mind::new();
+    /// m.set_mixer(true);
+    /// m.learn_bulk(&text);
+    /// let before = m.measure_frozen(&text);
+    /// m.tune_mixer(&text);
+    /// m.tune_mixer(&text);
+    /// assert!(m.measure_frozen(&text).cost_q16 < before.cost_q16);
+    /// ```
+    pub fn tune_mixer(&mut self, text: &str) -> Reading {
+        if !self.mixed {
+            return self.measure_frozen(text);
+        }
+        let mut r = Reading::default();
+        let mut history = self.history.clone();
+        let mut window = self.window.clone();
+        let trie = Trie::build(&self.counts);
+        let mut trace = Vec::new();
+        for unit in units(text) {
+            r.chars += unit.chars().count() as u64;
+            r.units += 1;
+            let id = self.units.get(unit);
+            let chain = self.chain_mixed(&history, &window);
+            let mut m = Measure(0);
+            trace.clear();
+            self.mixer.code(
+                &trie,
+                &self.contexts,
+                &chain,
+                id,
+                &mut Io::Put(&mut m),
+                &mut trace,
+            );
+            self.mixer.learn(&trace, id.is_none());
+            r.cost_q16 += m.0;
+            if id.is_none() {
+                r.cost_q16 += self.spelling.spell_frozen(unit);
+                r.novel += 1;
+            }
+            history.push(id.unwrap_or(u32::MAX));
+            if history.len() > MAX_ORDER {
+                history.remove(0);
+            }
+            if self.words {
+                window.push(id.unwrap_or(u32::MAX), is_word_unit(unit));
+            }
+        }
+        r
+    }
+
     /// Reads a text and writes it as real bits: the bytes a mind that knows the same
     /// (for example a new mind, if this one is new) decodes with [`Mind::decode`].
     pub fn encode(&mut self, text: &str) -> (Vec<u8>, Reading) {

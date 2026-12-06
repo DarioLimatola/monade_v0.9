@@ -266,6 +266,10 @@ pub struct Settings {
     /// `Some(8)` the control (a window of words that skips the last 8), `None` off. Only with
     /// the mixer; the trained, frozen and cold minds alike.
     pub words: Option<usize>,
+    /// The mixer in training (0.9.12): before each training work is learned in bulk, the mixer
+    /// learns on its first so many bytes, coded by the mind as it is (frozen, as a held-out
+    /// work is measured); 0: off (bulk learning alone does not teach the mixer).
+    pub tune: u64,
     /// Save the trained mind in this folder, with the list of the works it learned, right after
     /// training and before any held-out work is read (0.9.11, P0: the mind saved is the mind
     /// measured frozen, never one that read validation or test text). Not with `mind`.
@@ -618,6 +622,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         learned.push(w);
         train_replaced += replaced;
         read_bytes += text.len() as u64;
+        if s.tune > 0 && s.mixer {
+            let mut end = (s.tune as usize).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            mind.tune_mixer(&text[..end]);
+        }
         let r = mind.learn_bulk(&text);
         n_train += 1;
         train.chars += r.chars;
@@ -803,6 +814,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             Some(l) => format!("control (the window skips the last {l} words)"),
         }
     );
+    if s.tune > 0 {
+        let _ = writeln!(
+            out,
+            "mixer       learns in training: the first {} KB of every training work, coded frozen before the work is learned",
+            s.tune >> 10
+        );
+    }
     let _ = writeln!(
         out,
         "boundaries  frozen-global: every held-out work starts from the trained mind, untouched (its history: the last units of training); prequential: works read in order, learning, the history goes on across works (as in training); cold: the held-out works as one text"
@@ -1006,6 +1024,7 @@ mod tests {
             mind,
             mixer: true,
             words: None,
+            tune: 0,
             save: None,
             census: false,
         };
@@ -1061,6 +1080,7 @@ mod tests {
             mind: None,
             mixer: true,
             words: None,
+            tune: 0,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1133,6 +1153,7 @@ mod tests {
             mind: None,
             mixer: false,
             words: None,
+            tune: 0,
             save: None,
             census: false,
         };
@@ -1213,6 +1234,7 @@ mod tests {
             mind: None,
             mixer: false,
             words: None,
+            tune: 0,
             save: None,
             census: false,
         };

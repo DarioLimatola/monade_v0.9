@@ -12,6 +12,9 @@
   the same table, as 3 more inputs of the octal mixer (`mixer::WORD_ORDERS`). `control`: the
   window skips the last 8 words. The arena `mixer` grows (version 2): minds saved before are
   refused. Off, the codes are unchanged (golden checks).
+- **The mixer learns in training (`Mind::tune_mixer`, bench `--tune-mixer KB`, default 0):**
+  before each training work is learned in bulk, the mixer learns on its first KB, coded by the
+  mind as it is (frozen: the regime of the frozen-global measure); nothing else changes.
 
 ## 0.9.11 — unreleased (memory plan, clean save)
 

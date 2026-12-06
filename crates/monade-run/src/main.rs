@@ -39,7 +39,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--census yes]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--tune-mixer KB] [--census yes]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
@@ -339,6 +339,7 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "write-held",
                     "mixer",
                     "words",
+                    "tune-mixer",
                     "memory-mb",
                     "census",
                 ],
@@ -790,6 +791,7 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             Some("control") => Some(8),
             Some(_) => return Err(CliError::Usage("--words is yes, no or control".into())),
         },
+        tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
     };
     bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
 }
