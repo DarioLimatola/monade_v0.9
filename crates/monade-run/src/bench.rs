@@ -266,11 +266,16 @@ pub struct Settings {
     /// `Some(8)` the control (a window of words that skips the last 8), `None` off. Only with
     /// the mixer; the trained, frozen and cold minds alike.
     pub words: Option<usize>,
-    /// The concepts of the words in the window (0.9.12, plan P1): `Some(false)` on, `Some(true)`
-    /// the control (addresses made from permuted signatures), `None` off. The addresses are
-    /// learned from the first [`CONCEPT_BYTES`] of the training works. Only with the mixer;
+    /// The concepts of the words in the window (0.9.12, plan P1; `None` off). The addresses
+    /// are learned from the first [`CONCEPT_BYTES`] of the training works. Only with the mixer;
     /// the trained, frozen and cold minds alike. Turns the window over words on.
-    pub concepts: Option<bool>,
+    pub concepts: Option<Concepts>,
+    /// The words given a concept from their signature (the most frequent units).
+    pub concept_words: usize,
+    /// The training text read to learn the signatures before the training.
+    pub concept_bytes: u64,
+    /// Reorganize the concepts at every sleep, the signatures learning on every training work.
+    pub concept_reorganize: bool,
     /// The mixer in training (0.9.12): before each training work is learned in bulk, the mixer
     /// learns on its first so many bytes, coded by the mind as it is (frozen, as a held-out
     /// work is measured); 0: off (bulk learning alone does not teach the mixer).
@@ -561,76 +566,113 @@ fn census_report(mind: &Mind, learned: &[&Work]) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// How the bench gives the words their concepts ([`Settings::concepts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Concepts {
+    /// The addresses of the known words; the rare words by their ending.
+    On,
+    /// The addresses of the known words only (the rare words: none).
+    Exact,
+    /// The control: addresses of permuted signatures (endings as `On`).
+    Control,
+}
+
+/// The words given a concept from their signature by default.
+pub const CONCEPT_WORDS: usize = 16_384;
+
 /// The training text read to learn the signatures of the concepts: 18 MB.
 pub const CONCEPT_BYTES: u64 = 18 << 20;
 
-/// The semantic octal address of the words (plan P1): signatures learned (window 4, positions,
-/// centred, 4096 units) on the first [`CONCEPT_BYTES`] of `works`, split by 8 for 3 levels.
-/// `control`: the signatures are permuted among the units first. Returns the map and a line.
-fn concept_map(
-    works: &[&Work],
-    control: bool,
-) -> std::io::Result<(std::collections::BTreeMap<String, u16>, String)> {
-    use monade_core::concepts::{addresses, DEPTH, NONE};
-    use monade_core::signature::{is_word, Counts, Dictionary, Learner};
-    let start = Instant::now();
-    let st = monade_core::signature::Settings {
-        top: 4096,
-        center: true,
-        ..Default::default()
-    };
-    let mut counts = Counts::default();
-    let mut used: Vec<&Work> = Vec::new();
-    let mut bytes = 0u64;
-    for (w, item) in works.iter().zip(prefetch(works)) {
-        if bytes >= CONCEPT_BYTES {
-            break;
+/// The concepts of a bench (plan P1): the learner of the signatures of the words, kept to
+/// reorganize the concepts at every sleep ([`Settings::concept_reorganize`]).
+struct ConceptRun {
+    learner: monade_core::signature::Learner,
+    /// The words split into concepts (ids of the learner, most frequent first).
+    members: Vec<u32>,
+    mode: Concepts,
+    /// Training works read before the training (their signatures are learned).
+    works_read: usize,
+}
+
+impl ConceptRun {
+    /// Signatures learned (window 4, positions, centred, the `top` most frequent units) on the
+    /// first `bytes` of `works`; then the first organization of the concepts of `mind`.
+    fn start(
+        works: &[&Work],
+        mode: Concepts,
+        top: usize,
+        bytes: u64,
+        mind: &mut Mind,
+    ) -> std::io::Result<(ConceptRun, String)> {
+        use monade_core::signature::{is_word, Counts, Dictionary, Learner};
+        let start = Instant::now();
+        let st = monade_core::signature::Settings {
+            top,
+            center: true,
+            ..Default::default()
+        };
+        let mut counts = Counts::default();
+        let mut used: Vec<&Work> = Vec::new();
+        let mut read = 0u64;
+        for (w, item) in works.iter().zip(prefetch(works)) {
+            if read >= bytes {
+                break;
+            }
+            let (_, text, _) = item?;
+            read += text.len() as u64;
+            counts.add_text(&text, st.keep);
+            used.push(w);
         }
-        let (_, text, _) = item?;
-        bytes += text.len() as u64;
-        counts.add_text(&text, st.keep);
-        used.push(w);
-    }
-    let mut learner = Learner::new(
-        Dictionary::top(&counts, st.top),
-        &monade_core::space::Space::genesis(),
-        st,
-    )
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
-    drop(counts);
-    for item in prefetch(&used) {
-        let (_, text, _) = item?;
-        learner.learn(&text);
-    }
-    let mut sigs = learner.signatures();
-    if control {
-        for i in (1..sigs.len()).rev() {
-            let j = (monade_core::mix::mix64(0xc0c ^ i as u64) % (i as u64 + 1)) as usize;
-            sigs.swap(i, j);
+        let mut learner = Learner::new(
+            Dictionary::top(&counts, st.top),
+            &monade_core::space::Space::genesis(),
+            st,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        drop(counts);
+        for item in prefetch(&used) {
+            let (_, text, _) = item?;
+            learner.learn(&text);
         }
+        let dict = learner.dictionary();
+        let members: Vec<u32> = (0..dict.len() as u32)
+            .filter(|&i| is_word(dict.unit(i)))
+            .collect();
+        let run = ConceptRun {
+            learner,
+            members,
+            mode,
+            works_read: used.len(),
+        };
+        run.apply(mind);
+        let line = format!(
+            "{} ({} words, 512 concepts, signatures of the first {} MB of training, {} ms)",
+            match mode {
+                Concepts::Control => "control: addresses of permuted signatures, rare words by ending",
+                Concepts::Exact => "exact: concept of the last word, of the last 2 (3 digits), of the last 3 (2 digits); rare words none",
+                Concepts::On => "on: concept of the last word, of the last 2 (3 digits), of the last 3 (2 digits); rare words by ending",
+            },
+            run.members.len(),
+            read >> 20,
+            start.elapsed().as_millis()
+        );
+        Ok((run, line))
     }
-    let dict = learner.dictionary();
-    let cands: Vec<u32> = (0..dict.len() as u32)
-        .filter(|&i| is_word(dict.unit(i)))
-        .collect();
-    let addr = addresses(&sigs, &cands, DEPTH);
-    let map: std::collections::BTreeMap<String, u16> = cands
-        .iter()
-        .filter(|&&c| addr[c as usize] != NONE)
-        .map(|&c| (dict.unit(c).to_string(), addr[c as usize]))
-        .collect();
-    let line = format!(
-        "{} ({} words, 512 concepts, signatures of the first {} MB of training, {} ms)",
-        if control {
-            "control: addresses of permuted signatures"
-        } else {
-            "on: concept of the last word, of the last 2 (3 digits), of the last 3 (2 digits)"
-        },
-        map.len(),
-        bytes >> 20,
-        start.elapsed().as_millis()
-    );
-    Ok((map, line))
+
+    /// Organizes the concepts of `mind` from the signatures as they are now (the control:
+    /// permuted). Returns how many words changed concept.
+    fn apply(&self, mind: &mut Mind) -> usize {
+        let mut sigs = self.learner.signatures();
+        if self.mode == Concepts::Control {
+            for i in (1..sigs.len()).rev() {
+                let j = (monade_core::mix::mix64(0xc0c ^ i as u64) % (i as u64 + 1)) as usize;
+                sigs.swap(i, j);
+            }
+        }
+        let dict = self.learner.dictionary();
+        let units: Vec<&str> = (0..dict.len() as u32).map(|i| dict.unit(i)).collect();
+        mind.organize_concepts(&sigs, &units, &self.members, self.mode != Concepts::Exact)
+    }
 }
 
 /// Runs a bench; returns the report.
@@ -663,15 +705,20 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     mind.set_near(s.near);
     mind.set_mixer(s.mixer);
     set_words(&mut mind, s.words);
-    let concepts = match s.concepts {
-        Some(control) if s.mixer => {
+    let mut concepts = match s.concepts {
+        Some(mode) if s.mixer => {
             eprintln!("bench: learning the concepts of the words");
-            let (map, line) = concept_map(&training(&all), control)?;
-            mind.set_concepts(map.clone());
-            Some((map, line))
+            Some(ConceptRun::start(
+                &training(&all),
+                mode,
+                s.concept_words,
+                s.concept_bytes,
+                &mut mind,
+            )?)
         }
         _ => None,
     };
+    let mut reorganized = (0u64, 0u64);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
     let mut since_sleep = 0u64;
@@ -716,6 +763,11 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.tune_mixer(&text[..end]);
         }
         let r = mind.learn_bulk(&text);
+        if let Some((run, _)) = &mut concepts {
+            if s.concept_reorganize && n_train as usize >= run.works_read {
+                run.learner.learn(&text);
+            }
+        }
         n_train += 1;
         train.chars += r.chars;
         since_sleep += r.chars;
@@ -733,6 +785,12 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 mind.sleep();
                 sleeps += 1;
                 since_sleep = 0;
+                if let Some((run, _)) = &concepts {
+                    if s.concept_reorganize {
+                        reorganized.0 += 1;
+                        reorganized.1 += run.apply(&mut mind) as u64;
+                    }
+                }
             }
         }
     }
@@ -810,6 +868,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     // the plain PPM measures the same text at the same time, in its own thread.
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
     let (near, mixer, words) = (s.near, s.mixer, s.words);
+    let lexicon = mind.concepts().clone();
     eprintln!("bench: cold PPM and encode/decode start");
     let cold_start = Instant::now();
     let (ppm_q16, coded, cold, decoded) = std::thread::scope(|sc| {
@@ -818,8 +877,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         cold_mind.set_near(near);
         cold_mind.set_mixer(mixer);
         set_words(&mut cold_mind, words);
-        if let Some((map, _)) = &concepts {
-            cold_mind.set_concepts(map.clone());
+        if concepts.is_some() {
+            cold_mind.set_concepts(lexicon.clone());
         }
         let (coded, cold) = cold_mind.encode(&held_text);
         drop(cold_mind);
@@ -827,8 +886,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         decoder.set_near(near);
         decoder.set_mixer(mixer);
         set_words(&mut decoder, words);
-        if let Some((map, _)) = &concepts {
-            decoder.set_concepts(map.clone());
+        if concepts.is_some() {
+            decoder.set_concepts(lexicon.clone());
         }
         let decoded = decoder
             .decode(&coded)
@@ -909,6 +968,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     );
     if let Some((_, line)) = &concepts {
         let _ = writeln!(out, "concepts    {line}");
+        if s.concept_reorganize {
+            let _ = writeln!(
+                out,
+                "concepts    reorganized at every sleep, the signatures learning on the whole training: {} times · {} words changed concept in all",
+                reorganized.0, reorganized.1
+            );
+        }
     }
     if s.tune > 0 {
         let _ = writeln!(
@@ -1121,6 +1187,9 @@ mod tests {
             mixer: true,
             words: None,
             concepts: None,
+            concept_words: CONCEPT_WORDS,
+            concept_bytes: CONCEPT_BYTES,
+            concept_reorganize: false,
             tune: 0,
             save: None,
             census: false,
@@ -1178,6 +1247,9 @@ mod tests {
             mixer: true,
             words: None,
             concepts: None,
+            concept_words: CONCEPT_WORDS,
+            concept_bytes: CONCEPT_BYTES,
+            concept_reorganize: false,
             tune: 0,
             save: Some(saved.clone()),
             census: true,
@@ -1252,6 +1324,9 @@ mod tests {
             mixer: false,
             words: None,
             concepts: None,
+            concept_words: CONCEPT_WORDS,
+            concept_bytes: CONCEPT_BYTES,
+            concept_reorganize: false,
             tune: 0,
             save: None,
             census: false,
@@ -1334,6 +1409,9 @@ mod tests {
             mixer: false,
             words: None,
             concepts: None,
+            concept_words: CONCEPT_WORDS,
+            concept_bytes: CONCEPT_BYTES,
+            concept_reorganize: false,
             tune: 0,
             save: None,
             census: false,

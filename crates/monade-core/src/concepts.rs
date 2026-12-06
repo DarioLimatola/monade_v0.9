@@ -44,9 +44,92 @@
 //! ```
 
 use crate::word::{Block, Word};
+use std::collections::BTreeMap;
+
+/// The shortest and longest ending (in characters) that gives a rare word a concept.
+pub const ENDING: (usize, usize) = (3, 5);
+
+/// The concepts of the words, as the mind reads them: the address of each word that has one
+/// and, for the other (rare) words, the address of the most frequent word with the same
+/// ending (the longest of [`ENDING`] characters, the word at least one character longer):
+/// spelling as the first guess of meaning (`-zione`, `-mente`, `-ness`). [`NONE`] if no ending
+/// matches. Empty: no concepts.
+///
+/// # Example
+///
+/// ```
+/// use monade_core::concepts::{Lexicon, NONE};
+/// let words = vec![("nazione".to_string(), 0o12), ("lentamente".to_string(), 0o34)];
+/// let lex = Lexicon::new(&words, true);
+/// assert_eq!(lex.get("nazione"), 0o12);
+/// assert_eq!(lex.get("stazione"), 0o12); // ending "zione"
+/// assert_eq!(lex.get("dolcemente"), 0o34); // ending "mente"
+/// assert_eq!(lex.get("casa"), NONE);
+/// assert_eq!(Lexicon::new(&words, false).get("stazione"), NONE);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lexicon {
+    exact: BTreeMap<String, u16>,
+    ending: BTreeMap<String, u16>,
+}
+
+impl Lexicon {
+    /// The lexicon of `words` (most frequent first; the first address of a word wins), with
+    /// endings for the rare words if `spelling`.
+    pub fn new(words: &[(String, u16)], spelling: bool) -> Lexicon {
+        let mut lex = Lexicon::default();
+        for (w, a) in words {
+            lex.exact.entry(w.clone()).or_insert(*a);
+            if !spelling {
+                continue;
+            }
+            let chars: Vec<char> = w.chars().collect();
+            for n in ENDING.0..=ENDING.1 {
+                if chars.len() > n {
+                    let end: String = chars[chars.len() - n..].iter().collect();
+                    lex.ending.entry(end).or_insert(*a);
+                }
+            }
+        }
+        lex
+    }
+
+    /// Whether there are no concepts.
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// The words with their own address.
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    /// The concept of a word.
+    pub fn get(&self, word: &str) -> u16 {
+        if let Some(&a) = self.exact.get(word) {
+            return a;
+        }
+        if self.ending.is_empty() {
+            return NONE;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        for n in (ENDING.0..=ENDING.1).rev() {
+            if chars.len() > n {
+                let end: String = chars[chars.len() - n..].iter().collect();
+                if let Some(&a) = self.ending.get(&end) {
+                    return a;
+                }
+            }
+        }
+        NONE
+    }
+}
 
 /// Levels of the address: 3 octal digits, 512 concepts.
 pub const DEPTH: u32 = 3;
+/// How much nearer (bits) another concept must be for a word to leave its concept when the
+/// concepts are reorganized ([`organize`]).
+pub const STAY: u64 = 16;
 /// Rounds of the split.
 pub const ROUNDS: u32 = 8;
 /// The address of a unit that is not split.
@@ -123,28 +206,65 @@ fn nearest_centre(s: &Block, centres: &[Block]) -> u8 {
 /// assert!(g.iter().all(|&x| x < 8));
 /// ```
 pub fn split8(sigs: &[Block], members: &[u32]) -> Vec<u8> {
+    split8_from(sigs, members, None, &[]).0
+}
+
+/// [`split8`], starting from the centres `init` of an earlier split (then the groups keep
+/// their numbers: the same concept keeps its digit) or, with none, from centres far apart
+/// (groups numbered by size). `prev`: the group each member had (8 or missing: none).
+/// Returns the groups and the centres.
+fn split8_from(
+    sigs: &[Block],
+    members: &[u32],
+    init: Option<&[Block; 8]>,
+    prev: &[u8],
+) -> (Vec<u8>, [Block; 8]) {
     let n = members.len();
-    if n <= 8 {
-        return (0..n as u8).collect();
-    }
     let sig = |i: usize| &sigs[members[i] as usize];
-    // Centres far apart.
-    let mut centres: Vec<Block> = vec![*sig(0)];
-    let mut far: Vec<u64> = (0..n).map(|i| sig(i).hamming(&centres[0])).collect();
-    while centres.len() < 8 {
-        let mut best = 0usize;
-        for i in 1..n {
-            if far[i] > far[best] {
-                best = i;
-            }
+    if n <= 8 && init.is_none() {
+        let mut c = [Block::ZERO; 8];
+        for (k, x) in c.iter_mut().enumerate().take(n) {
+            *x = *sig(k);
         }
-        let c = *sig(best);
-        for (i, f) in far.iter_mut().enumerate() {
-            *f = (*f).min(sig(i).hamming(&c));
-        }
-        centres.push(c);
+        return ((0..n as u8).collect(), c);
     }
-    let mut group: Vec<u8> = (0..n).map(|i| nearest_centre(sig(i), &centres)).collect();
+    let mut centres: [Block; 8] = match init {
+        Some(c) => *c,
+        None => {
+            // Centres far apart.
+            let mut c = [Block::ZERO; 8];
+            c[0] = *sig(0);
+            let mut far: Vec<u64> = (0..n).map(|i| sig(i).hamming(&c[0])).collect();
+            for ck in c.iter_mut().skip(1) {
+                let mut best = 0usize;
+                for i in 1..n {
+                    if far[i] > far[best] {
+                        best = i;
+                    }
+                }
+                *ck = *sig(best);
+                for (i, f) in far.iter_mut().enumerate() {
+                    *f = (*f).min(sig(i).hamming(ck));
+                }
+            }
+            c
+        }
+    };
+    // With an earlier split, a member stays in its group unless another centre is nearer by
+    // more than [`STAY`] bits (hysteresis: the concepts do not flicker).
+    let assign = |i: usize, centres: &[Block; 8]| {
+        let best = nearest_centre(sig(i), centres);
+        match prev.get(i).copied().filter(|&p| p < 8) {
+            Some(p)
+                if sig(i).hamming(&centres[p as usize])
+                    <= sig(i).hamming(&centres[best as usize]) + STAY =>
+            {
+                p
+            }
+            _ => best,
+        }
+    };
+    let mut group: Vec<u8> = (0..n).map(|i| assign(i, &centres)).collect();
     for _ in 0..ROUNDS {
         for (k, c) in centres.iter_mut().enumerate() {
             let inside: Vec<u32> = (0..n)
@@ -155,11 +275,14 @@ pub fn split8(sigs: &[Block], members: &[u32]) -> Vec<u8> {
                 *c = centre(sigs, &inside, c);
             }
         }
-        let next: Vec<u8> = (0..n).map(|i| nearest_centre(sig(i), &centres)).collect();
+        let next: Vec<u8> = (0..n).map(|i| assign(i, &centres)).collect();
         if next == group {
             break;
         }
         group = next;
+    }
+    if init.is_some() {
+        return (group, centres);
     }
     // Number the groups by size, the largest 0; ties: the group with the most frequent member.
     let mut size = [(0usize, usize::MAX, 0u8); 8];
@@ -173,10 +296,70 @@ pub fn split8(sigs: &[Block], members: &[u32]) -> Vec<u8> {
     }
     size.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut rename = [0u8; 8];
+    let mut renamed = [Block::ZERO; 8];
     for (new, s) in size.iter().enumerate() {
         rename[s.2 as usize] = new as u8;
+        renamed[new] = centres[s.2 as usize];
     }
-    group.iter().map(|&g| rename[g as usize]).collect()
+    (group.iter().map(|&g| rename[g as usize]).collect(), renamed)
+}
+
+/// The centres of an organization of the concepts: for every node of the tree (its level and
+/// the address prefix that leads to it), the 8 centres of its split. Kept by the mind so that a
+/// new organization starts from the last one ([`organize`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tree {
+    nodes: BTreeMap<(u32, u16), [Block; 8]>,
+}
+
+impl Tree {
+    /// Nodes of the tree (73 for 3 full levels: 1 + 8 + 64).
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the tree is empty (never organized).
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// The address of a new block: at every level the nearest of the 8 centres of the node
+    /// reached (ties: the lower digit), for `depth` levels or until a node is missing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use monade_core::concepts::{organize, Tree};
+    /// use monade_core::signature::index;
+    /// use monade_core::space::Space;
+    /// let s = Space::genesis();
+    /// let sigs: Vec<_> = (0..40).map(|i| index(&s, &format!("w{i}"))).collect();
+    /// let members: Vec<u32> = (0..40).collect();
+    /// let (a, tree) = organize(&sigs, &members, 1, &Tree::default(), &[]);
+    /// assert_eq!(tree.locate(&sigs[5], 1), a[5]);
+    /// ```
+    pub fn locate(&self, v: &Block, depth: u32) -> u16 {
+        let mut addr = 0u16;
+        for level in 0..depth.min(5) {
+            let Some(c) = self.nodes.get(&(level, addr)) else {
+                break;
+            };
+            addr |= u16::from(nearest_centre(v, c)) << (3 * level);
+        }
+        addr
+    }
+
+    /// The centre of the concept `addr` at `depth` digits (the centre its last split gave it).
+    pub fn centre(&self, addr: u16, depth: u32) -> Option<Block> {
+        if depth == 0 || addr == NONE {
+            return None;
+        }
+        let level = depth - 1;
+        let digit = (addr >> (3 * level)) & 7;
+        self.nodes
+            .get(&(level, prefix(addr, level)))
+            .map(|c| c[digit as usize])
+    }
 }
 
 /// The address of every unit of `sigs` ([`NONE`] for the units not in `members`), split for
@@ -193,28 +376,71 @@ pub fn split8(sigs: &[Block], members: &[u32]) -> Vec<u8> {
 /// assert_ne!(a[0], a[2]);
 /// ```
 pub fn addresses(sigs: &[Block], members: &[u32], depth: u32) -> Vec<u16> {
+    organize(sigs, members, depth, &Tree::default(), &[]).0
+}
+
+/// The reorganization of the concepts (plan P1, the `reorganize()` of the neural plan): the
+/// addresses as [`addresses`], each node starting from its centres in `last` when it has them,
+/// so a concept keeps its digits while the signatures change slowly; a node new to the tree
+/// starts from centres far apart; a word keeps its digit (`last_addr`, by unit id; [`NONE`] or
+/// missing: none) unless another centre is nearer by more than [`STAY`] bits. Returns the
+/// addresses and the new tree.
+///
+/// # Example
+///
+/// ```
+/// use monade_core::concepts::{organize, Tree};
+/// use monade_core::signature::index;
+/// use monade_core::space::Space;
+/// let s = Space::genesis();
+/// let sigs: Vec<_> = (0..40).map(|i| index(&s, &format!("w{i}"))).collect();
+/// let members: Vec<u32> = (0..40).collect();
+/// let (a, tree) = organize(&sigs, &members, 2, &Tree::default(), &[]);
+/// // The same signatures again, from the tree and the addresses: the same addresses.
+/// assert_eq!(organize(&sigs, &members, 2, &tree, &a).0, a);
+/// ```
+pub fn organize(
+    sigs: &[Block],
+    members: &[u32],
+    depth: u32,
+    last: &Tree,
+    last_addr: &[u16],
+) -> (Vec<u16>, Tree) {
     let mut out = vec![NONE; sigs.len()];
+    let mut tree = Tree::default();
     let depth = depth.min(5);
     for &m in members {
         out[m as usize] = 0;
     }
-    // Groups to split: (members, level).
-    let mut todo: Vec<(Vec<u32>, u32)> = vec![(members.to_vec(), 0)];
-    while let Some((ms, level)) = todo.pop() {
+    // Nodes to split: (members, level, prefix).
+    let mut todo: Vec<(Vec<u32>, u32, u16)> = vec![(members.to_vec(), 0, 0)];
+    while let Some((ms, level, pre)) = todo.pop() {
         if level >= depth || ms.is_empty() {
             continue;
         }
-        let g = split8(sigs, &ms);
+        let init = last.nodes.get(&(level, pre));
+        // The digit each member had at this level, if it was in this node.
+        let prev: Vec<u8> = ms
+            .iter()
+            .map(|&m| match last_addr.get(m as usize).copied() {
+                Some(a) if a != NONE && init.is_some() && prefix(a, level) == pre => {
+                    ((a >> (3 * level)) & 7) as u8
+                }
+                _ => 8,
+            })
+            .collect();
+        let (g, centres) = split8_from(sigs, &ms, init, &prev);
+        tree.nodes.insert((level, pre), centres);
         let mut parts: Vec<Vec<u32>> = vec![Vec::new(); 8];
         for (&m, &d) in ms.iter().zip(&g) {
             out[m as usize] |= u16::from(d) << (3 * level);
             parts[d as usize].push(m);
         }
-        for p in parts {
-            todo.push((p, level + 1));
+        for (d, p) in parts.into_iter().enumerate() {
+            todo.push((p, level + 1, pre | (d as u16) << (3 * level)));
         }
     }
-    out
+    (out, tree)
 }
 
 #[cfg(test)]
@@ -249,6 +475,31 @@ mod tests {
                 assert_eq!(same, family[i] == family[j], "{i} {j}");
             }
         }
+    }
+
+    /// A reorganization from the last tree and addresses moves fewer words than a new
+    /// organization when the signatures change a little.
+    #[test]
+    fn reorganizing_keeps_most_concepts() {
+        let space = crate::space::Space::genesis();
+        let sigs: Vec<Block> = (0..600)
+            .map(|i| crate::signature::index(&space, &format!("w{i}")))
+            .collect();
+        let members: Vec<u32> = (0..600).collect();
+        let (a, tree) = organize(&sigs, &members, DEPTH, &Tree::default(), &[]);
+        // 4 bits change in every signature.
+        let moved: Vec<Block> = sigs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let mut b = *b;
+                b.0[i % 8] = Word::new(b.0[i % 8].bits() ^ (0x1111 << (i % 40)));
+                b
+            })
+            .collect();
+        let (warm, _) = organize(&moved, &members, DEPTH, &tree, &a);
+        let changed = |x: &[u16]| x.iter().zip(&a).filter(|(p, q)| p != q).count();
+        assert!(changed(&warm) * 20 <= a.len(), "{}", changed(&warm));
     }
 
     proptest! {

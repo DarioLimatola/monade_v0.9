@@ -52,7 +52,6 @@ pub use crate::spelling::Spelling;
 use crate::spelling::{Measure, Sink, Writing, SYMS};
 use crate::table::{Excluded, Table, View};
 use core::fmt;
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 /// The longest context, in units.
@@ -254,7 +253,9 @@ pub struct Mind {
     words: bool,
     window: Words,
     /// The semantic octal addresses of the words ([`Mind::set_concepts`]; empty: none).
-    concepts: BTreeMap<String, u16>,
+    concepts: crate::concepts::Lexicon,
+    /// The centres of the last organization of the concepts ([`Mind::organize_concepts`]).
+    concept_tree: crate::concepts::Tree,
 }
 
 /// The attention window over words (0.9.12, [`Mind::set_words`]): the last words read,
@@ -432,7 +433,8 @@ impl Mind {
             mixed: false,
             words: false,
             window: Words::default(),
-            concepts: BTreeMap::new(),
+            concepts: crate::concepts::Lexicon::default(),
+            concept_tree: crate::concepts::Tree::default(),
         }
     }
 
@@ -452,25 +454,70 @@ impl Mind {
 
     /// Puts the concepts of the words in the window over words (plan P1, 0.9.12): the window
     /// holds the semantic octal address of each word ([`crate::concepts`]; `NONE` for the words
-    /// not in `map`) and its contexts are made of concepts ([`Mind::set_words`] is turned on).
-    /// An empty map turns the concepts off. Not saved; encoder and decoder must agree.
-    pub fn set_concepts(&mut self, map: BTreeMap<String, u16>) {
-        self.window.concepts = !map.is_empty();
-        if !map.is_empty() {
+    /// without one, [`crate::concepts::Lexicon`]) and its contexts are made of concepts
+    /// ([`Mind::set_words`] is turned on). An empty lexicon turns the concepts off. Not saved;
+    /// encoder and decoder must agree.
+    pub fn set_concepts(&mut self, lex: crate::concepts::Lexicon) {
+        self.window.concepts = !lex.is_empty();
+        if !lex.is_empty() {
             self.words = true;
         }
-        self.concepts = map;
+        self.concepts = lex;
+    }
+
+    /// Organizes (or reorganizes) the concepts of the words from their signatures (plan P1):
+    /// `sigs[i]` is the signature of the unit `units[i]`, `members` the ids to split (words,
+    /// most frequent first). Each node of the tree starts from its centres of the last
+    /// organization, so the concepts keep their digits while the signatures change slowly
+    /// ([`crate::concepts::organize`]); then [`Mind::set_concepts`] with the new addresses
+    /// (rare words by their ending if `spelling`). Contexts learned with the old addresses stay
+    /// in the table and fade as any other. Returns how many members changed address.
+    pub fn organize_concepts(
+        &mut self,
+        sigs: &[crate::word::Block],
+        units: &[&str],
+        members: &[u32],
+        spelling: bool,
+    ) -> usize {
+        use crate::concepts::{organize, Lexicon, DEPTH, NONE};
+        let last: Vec<u16> = units
+            .iter()
+            .map(|u| {
+                if self.concept_tree.is_empty() {
+                    NONE
+                } else {
+                    self.concepts.get(u)
+                }
+            })
+            .collect();
+        let (addr, tree) = organize(sigs, members, DEPTH, &self.concept_tree, &last);
+        let words: Vec<(String, u16)> = members
+            .iter()
+            .filter(|&&m| addr[m as usize] != NONE)
+            .map(|&m| (units[m as usize].to_string(), addr[m as usize]))
+            .collect();
+        let changed = if self.concept_tree.is_empty() {
+            words.len()
+        } else {
+            words
+                .iter()
+                .filter(|(w, a)| self.concepts.get(w) != *a)
+                .count()
+        };
+        self.concept_tree = tree;
+        self.set_concepts(Lexicon::new(&words, spelling));
+        changed
+    }
+
+    /// The concepts of the words ([`Mind::set_concepts`]).
+    pub fn concepts(&self) -> &crate::concepts::Lexicon {
+        &self.concepts
     }
 
     /// What the window holds for a unit: the concept of a word (with concepts) or the id.
     fn window_id(&self, id: Option<u32>, unit: &str) -> u32 {
         if self.window.concepts && is_word_unit(unit) {
-            u32::from(
-                self.concepts
-                    .get(unit)
-                    .copied()
-                    .unwrap_or(crate::concepts::NONE),
-            )
+            u32::from(self.concepts.get(unit))
         } else {
             id.unwrap_or(u32::MAX)
         }
@@ -1914,11 +1961,12 @@ mod tests {
     #[test]
     fn the_concepts_code_and_learn_alike() {
         let text = format!("{TEXT} {TEXT}, e poi ancora: {TEXT}");
-        let map: BTreeMap<String, u16> = text
+        let words: Vec<(String, u16)> = text
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
+            .filter(|w| w.len() > 4)
             .map(|w| (w.to_string(), (w.len() % 8) as u16 * 9))
             .collect();
+        let map = crate::concepts::Lexicon::new(&words, true);
         let on = |m: &mut Mind| {
             m.set_mixer(true);
             m.set_concepts(map.clone());

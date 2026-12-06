@@ -39,6 +39,8 @@ pub struct Settings {
     pub predict: bool,
     /// Build the semantic octal address of the words and measure it (plan P1).
     pub concepts: bool,
+    /// Measure the concepts of higher order: groups of 8 words (plan P1, round 6).
+    pub groups: bool,
 }
 
 /// How many nearest words are listed and measured.
@@ -753,6 +755,215 @@ fn concepts_measure(
     out
 }
 
+/// Counts of targets per context, for a Witten-Bell estimate backed off to a coarser model.
+#[derive(Default)]
+struct Wb {
+    pair: HashMap<(u64, u16), u64>,
+    /// Per context: samples and distinct targets.
+    row: HashMap<u64, (u64, u64)>,
+}
+
+impl Wb {
+    fn new(samples: impl Iterator<Item = (u64, u16)>) -> Wb {
+        let mut w = Wb::default();
+        for (c, t) in samples {
+            let n = w.pair.entry((c, t)).or_insert(0);
+            *n += 1;
+            let r = w.row.entry(c).or_insert((0, 0));
+            r.0 += 1;
+            r.1 += u64::from(*n == 1);
+        }
+        w
+    }
+
+    /// The probability of `t` in `c` as (numerator, denominator), backed off to `back`.
+    fn prob(&self, c: u64, t: u16, back: (u64, u64)) -> (u64, u64) {
+        let (r, u) = self.row.get(&c).copied().unwrap_or((0, 0));
+        if r == 0 {
+            return back;
+        }
+        let n = self.pair.get(&(c, t)).copied().unwrap_or(0);
+        // (n + u · b/B) / (r + u) = (n·B + u·b) / ((r + u)·B)
+        let num = u128::from(n) * u128::from(back.1) + u128::from(u) * u128::from(back.0);
+        let den = u128::from(r + u) * u128::from(back.1);
+        // Scale into u64.
+        let shift = (128 - den.leading_zeros()).saturating_sub(62);
+        ((num >> shift).max(1) as u64, (den >> shift) as u64)
+    }
+}
+
+/// Millibits per sample of a list of (numerator, denominator) probabilities.
+fn millibits(probs: &[(u64, u64)]) -> u64 {
+    let c: u64 = probs
+        .iter()
+        .map(|&(n, d)| monade_core::mix::cost_q16(n, d))
+        .sum();
+    c * 1000 / 65536 / probs.len().max(1) as u64
+}
+
+/// Concepts of higher order (plan P1, round 6; estimates: Witten-Bell, backed off to the word
+/// before, then to the word alone): the last 8 words before a word, as the bundle
+/// of the centres of their concepts (`bag`: majority alone; `ordered`: each bound to its
+/// place, vsa.rs), organized by 8 for 3 levels with the same function as the words (the
+/// concept of the group: a semantic field). Measured: the bits of the concept of the word
+/// after (3 digits) given the concept of the word before, and given it with the concept of
+/// the group (1 or 2 digits); control: the groups made from permuted concept centres.
+///
+/// Thresholds fixed before the first run: PASSED if, for bag or ordered, the group at 2
+/// digits saves at least 0.050 bits over the word before alone, and the control saves less
+/// than 1/3 of it.
+fn groups_measure(sigs: &[Block], cands: &[u32], train: &[Vec<u32>], valid: &[Vec<u32>]) -> String {
+    use monade_core::concepts::{organize, prefix, Tree, DEPTH, NONE};
+    use monade_core::mix::mix64;
+    use monade_core::vsa::Roles;
+    use monade_core::word::{majority, Word};
+    const SAMPLE: usize = 30_000;
+    let mut out = String::new();
+    let (addr, tree) = organize(sigs, cands, DEPTH, &Tree::default(), &[]);
+    let centre = |a: u16| tree.centre(a, DEPTH).unwrap_or(Block::ZERO);
+    // Centres permuted among the concepts (control).
+    let mut perm: Vec<u16> = (0..512).collect();
+    for i in (1..perm.len()).rev() {
+        let j = (mix64(0x9a7 ^ i as u64) % (i as u64 + 1)) as usize;
+        perm.swap(i, j);
+    }
+    let roles = Roles::new(&Space::genesis());
+    let bag = |parts: &[Block]| {
+        let mut all: Vec<&[Word]> = parts.iter().map(|b| &b.0[..]).collect();
+        let tie = roles.tie();
+        if all.len().is_multiple_of(2) {
+            all.push(&tie.0[..]);
+        }
+        let mut o = Block::ZERO;
+        majority(&all, &mut o.0).expect("parts");
+        o
+    };
+    // The group vector before each position >= 8 of a run of words.
+    let vectors = |runs: &[Vec<u32>], ordered: bool, control: bool| -> Vec<Vec<Block>> {
+        runs.iter()
+            .map(|r| {
+                (8..r.len())
+                    .map(|t| {
+                        let parts: Vec<Block> = r[t - 8..t]
+                            .iter()
+                            .map(|&w| {
+                                let a = addr[w as usize];
+                                let a = if control && a != NONE {
+                                    perm[a as usize]
+                                } else {
+                                    a
+                                };
+                                centre(a)
+                            })
+                            .collect();
+                        if ordered {
+                            roles.bundle(&parts).expect("8 parts")
+                        } else {
+                            bag(&parts)
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let _ = writeln!(
+        out,
+        "groups (concepts of higher order): {} training runs of words · {} validation runs",
+        train.len(),
+        valid.len()
+    );
+    // Samples: (concept of w-1, concept of the word), and the group at 1 and 2 digits.
+    let samples = |runs: &[Vec<u32>], g: &[Vec<u16>]| -> Vec<(u16, u16, u16)> {
+        let mut v = Vec::new();
+        for (r, gs) in runs.iter().zip(g) {
+            for (t, &ga) in (8..r.len()).zip(gs) {
+                v.push((addr[r[t - 1] as usize], addr[r[t] as usize], ga));
+            }
+        }
+        v
+    };
+    let mut pass = false;
+    for ordered in [false, true] {
+        let name = if ordered { "ordered" } else { "bag" };
+        let mut saved = [0i64; 2];
+        for control in [false, true] {
+            let tv = vectors(train, ordered, control);
+            let flat: Vec<Block> = tv.iter().flatten().copied().collect();
+            let step = (flat.len() / SAMPLE).max(1);
+            let pick: Vec<Block> = flat.iter().step_by(step).copied().collect();
+            let ids: Vec<u32> = (0..pick.len() as u32).collect();
+            let (_, gtree) = organize(&pick, &ids, DEPTH, &Tree::default(), &[]);
+            let loc = |vs: &[Vec<Block>]| -> Vec<Vec<u16>> {
+                vs.iter()
+                    .map(|r| r.iter().map(|v| gtree.locate(v, DEPTH)).collect())
+                    .collect()
+            };
+            let tg = loc(&tv);
+            let vg = loc(&vectors(valid, ordered, control));
+            let ts = samples(train, &tg);
+            let vs = samples(valid, &vg);
+            // Models (Witten-Bell): word after alone (add-one), given w-1, given the group,
+            // given w-1 and the group (backed off to w-1).
+            let mut uni = vec![0u64; 513];
+            for x in &ts {
+                uni[usize::from(x.1.min(512))] += 1;
+            }
+            let total = ts.len() as u64;
+            let p0 = |t: u16| (uni[usize::from(t.min(512))] + 1, total + 513);
+            let m1 = Wb::new(ts.iter().map(|x| (u64::from(x.0), x.1)));
+            let alone = millibits(&vs.iter().map(|x| p0(x.1)).collect::<Vec<_>>());
+            let p1 = |x: &(u16, u16, u16)| m1.prob(u64::from(x.0), x.1, p0(x.1));
+            let w1 = millibits(&vs.iter().map(p1).collect::<Vec<_>>());
+            let mut line = format!(
+                "  {name}{}: word after alone {} · given w-1 {}",
+                if control { " (control)" } else { "" },
+                alone,
+                w1
+            );
+            for d in 1..=2u32 {
+                let gk = |x: &(u16, u16, u16)| u64::from(prefix(x.2, d));
+                let bk = |x: &(u16, u16, u16)| u64::from(x.0) << 16 | gk(x);
+                let mg = Wb::new(ts.iter().map(|x| (gk(x), x.1)));
+                let mb = Wb::new(ts.iter().map(|x| (bk(x), x.1)));
+                let galone = millibits(
+                    &vs.iter()
+                        .map(|x| mg.prob(gk(x), x.1, p0(x.1)))
+                        .collect::<Vec<_>>(),
+                );
+                let both = millibits(
+                    &vs.iter()
+                        .map(|x| mb.prob(bk(x), x.1, p1(x)))
+                        .collect::<Vec<_>>(),
+                );
+                if d == 2 {
+                    saved[usize::from(control)] = w1 as i64 - both as i64;
+                }
+                let _ = write!(
+                    line,
+                    " · group {d} digit alone {galone} · w-1 + group {d} digit {both} (saves {})",
+                    w1 as i64 - both as i64
+                );
+            }
+            let _ = writeln!(out, "{line} (millibits)");
+        }
+        let ok = saved[0] >= 50 && saved[1] * 3 < saved[0];
+        pass |= ok;
+        let _ = writeln!(
+            out,
+            "  {name}: group at 2 digits saves {} millibits, control {} (≥ 50, control < 1/3): {}",
+            saved[0],
+            saved[1],
+            if ok { "PASSED" } else { "FAILED" }
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  gate of the concepts of higher order: {}",
+        if pass { "PASSED" } else { "FAILED" }
+    );
+    out
+}
+
 pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
     s.sig.check().map_err(|e| e.to_string())?;
     bench::ready(corpus)?;
@@ -972,6 +1183,45 @@ pub fn run(corpus: &Path, s: &Settings) -> Result<String, String> {
             &index, &sigs, &cands, &samples, &seen, &succ,
         ));
     }
+    if s.groups {
+        let is_cand: Vec<bool> = (0..dict.len() as u32)
+            .map(|i| is_word(dict.unit(i)))
+            .collect();
+        // Runs of words of the dictionary (signs skipped, other units break a run).
+        let runs = |ids: &[Option<u32>], into: &mut Vec<Vec<u32>>| {
+            let mut run: Vec<u32> = Vec::new();
+            for id in ids {
+                match id {
+                    Some(i) if is_cand[*i as usize] => run.push(*i),
+                    Some(_) => {}
+                    None => {
+                        if run.len() > 8 {
+                            into.push(std::mem::take(&mut run));
+                        }
+                        run.clear();
+                    }
+                }
+            }
+            if run.len() > 8 {
+                into.push(run);
+            }
+        };
+        let mut train_runs: Vec<Vec<u32>> = Vec::new();
+        for item in prefetch(&used) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            runs(&dict.stream(&text, st.keep), &mut train_runs);
+        }
+        let valid: Vec<&Work> = all
+            .iter()
+            .filter(|w| bench::split(w.bucket) == "validation")
+            .collect();
+        let mut valid_runs: Vec<Vec<u32>> = Vec::new();
+        for item in prefetch(&valid) {
+            let (_, text, _) = item.map_err(|e| e.to_string())?;
+            runs(&dict.stream(&text, st.keep), &mut valid_runs);
+        }
+        out.push_str(&groups_measure(&sigs, &cands, &train_runs, &valid_runs));
+    }
     if let Some(path) = &s.out {
         let text = signatures_text(st, dict, &sigs, &cands);
         std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1034,6 +1284,7 @@ mod tests {
             vsa: true,
             predict: true,
             concepts: true,
+            groups: true,
         };
         let out = run(&dir, &s).unwrap();
         assert!(out.contains("near king"), "{out}");
@@ -1042,6 +1293,10 @@ mod tests {
         assert!(out.contains("random vectors, random groups"), "{out}");
         assert!(out.contains("gate (≥ +2.0 points"), "{out}");
         assert!(out.contains("descent at 1 digit"), "{out}");
+        assert!(
+            out.contains("gate of the concepts of higher order"),
+            "{out}"
+        );
         assert!(out.contains("times): queen 92"), "{out}");
         assert!(
             out.contains("missing (not in the dictionary): king/König"),

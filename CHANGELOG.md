@@ -40,6 +40,15 @@
   (2 digits), with the tail, in the same table and the same mixer slots. The bench learns the
   addresses from signatures of the first 18 MB of training (4096 units, centred); `control`:
   addresses of permuted signatures. Not saved; encoder and decoder agree.
+- **Concepts: rare words, reorganization, on by default.** Rare words take the concept of
+  the most frequent word with the same ending (3 to 5 characters; `concepts::Lexicon`;
+  `--concepts exact` without). 16,384 words get a concept from their signature
+  (`--concept-words K`). `Mind::organize_concepts` reorganizes the concepts from new
+  signatures starting from the last tree of centres, a word leaving its concept only if
+  another is nearer by more than 16 bits (`concepts::organize`, `STAY`); the bench does it at
+  every sleep with `--concept-reorganize yes` (signatures learned before training on
+  `--concept-mb MB`, then on every training work). The bench turns the concepts on by
+  default (`--concepts no` for the old predictor).
 
 ## 0.9.11 — unreleased (memory plan, clean save)
 

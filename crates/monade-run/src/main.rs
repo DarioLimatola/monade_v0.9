@@ -39,13 +39,13 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|no|control] [--tune-mixer KB] [--census yes]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--tune-mixer KB] [--census yes]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
                      [--keep all|nospace|words] [--center yes|no] [--near WORDS]
                      [--gold FILE] [--out FILE] [--vsa yes|no] [--predict yes|no]
-                     [--concepts yes|no]
+                     [--concepts yes|no] [--groups yes|no]
   monade-run tools ARGS...
   monade-run append-foundation --name N --text T --motive M [--state active|suspended] [--amends ID]
   monade-run set-spec KEY VALUE --motive M
@@ -125,6 +125,8 @@ USAGE
            word after (hit@8 by Hamming) better than frequency? With a permuted control
            --concepts yes: the semantic octal address of the words (8 concepts, 64, 512):
            the words of each concept, the gold pairs (--gold) and the descent
+           --groups yes: concepts of higher order: the last 8 words as one vector (bag and
+           ordered), organized by 8; do they tell the concept of the word after?
   tools    runs the Python tools with uv: `tools doctor`, `tools card new ...`
 
 OPTIONS
@@ -345,6 +347,9 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "mixer",
                     "words",
                     "concepts",
+                    "concept-words",
+                    "concept-mb",
+                    "concept-reorganize",
                     "tune-mixer",
                     "memory-mb",
                     "census",
@@ -369,6 +374,7 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "vsa",
                     "predict",
                     "concepts",
+                    "groups",
                 ],
                 0,
             )?;
@@ -800,11 +806,19 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             Some(_) => return Err(CliError::Usage("--words is yes, no or control".into())),
         },
         concepts: match a.flag("concepts") {
-            None | Some("no") => None,
-            Some("yes") => Some(false),
-            Some("control") => Some(true),
-            Some(_) => return Err(CliError::Usage("--concepts is yes, no or control".into())),
+            Some("no") => None,
+            None | Some("yes") => Some(bench::Concepts::On),
+            Some("exact") => Some(bench::Concepts::Exact),
+            Some("control") => Some(bench::Concepts::Control),
+            Some(_) => {
+                return Err(CliError::Usage(
+                    "--concepts is yes, exact, no or control".into(),
+                ))
+            }
         },
+        concept_words: number(a, "concept-words")?.map_or(bench::CONCEPT_WORDS, |k| k as usize),
+        concept_bytes: number(a, "concept-mb")?.map_or(bench::CONCEPT_BYTES, |mb| mb << 20),
+        concept_reorganize: yes_no(a, "concept-reorganize", false)?,
         tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
     };
     bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
@@ -857,6 +871,7 @@ fn words_command(a: &Args) -> Result<String, CliError> {
         vsa: yes_no(a, "vsa", false)?,
         predict: yes_no(a, "predict", false)?,
         concepts: yes_no(a, "concepts", false)?,
+        groups: yes_no(a, "groups", false)?,
     };
     words::run(&corpus(a), &settings).map_err(CliError::Tool)
 }
