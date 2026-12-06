@@ -25,8 +25,13 @@
   (centres far apart, then majority rounds), each group again into 8, 3 levels (8, 64, 512
   concepts, 2 bytes per word; digit 0 the largest group). Measured: the words of each concept,
   the gold pairs sharing a prefix against chance, the descent (bits saved on the concept of
-  the word after, given the concept of the word before) against permuted signatures. Not yet
-  used by prediction.
+  the word after, given the concept of the word before) against permuted signatures.
+- **Concepts in the mixer (`Mind::set_concepts`, bench `--concepts yes|no|control`, default
+  no):** the window over words holds the concept of each word instead of its id; its 3
+  contexts become the concept of the last word, of the last 2 (3 digits) and of the last 3
+  (2 digits), with the tail, in the same table and the same mixer slots. The bench learns the
+  addresses from signatures of the first 18 MB of training (4096 units, centred); `control`:
+  addresses of permuted signatures. Not saved; encoder and decoder agree.
 
 ## 0.9.11 — unreleased (memory plan, clean save)
 

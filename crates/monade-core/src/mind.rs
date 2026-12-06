@@ -52,6 +52,7 @@ pub use crate::spelling::Spelling;
 use crate::spelling::{Measure, Sink, Writing, SYMS};
 use crate::table::{Excluded, Table, View};
 use core::fmt;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 /// The longest context, in units.
@@ -252,6 +253,8 @@ pub struct Mind {
     mixed: bool,
     words: bool,
     window: Words,
+    /// The semantic octal addresses of the words ([`Mind::set_concepts`]; empty: none).
+    concepts: BTreeMap<String, u16>,
 }
 
 /// The attention window over words (0.9.12, [`Mind::set_words`]): the last words read,
@@ -265,6 +268,8 @@ struct Words {
     /// Words skipped before the window (0; the control of the bench: 8, a window of words
     /// as frequent but not the last ones read).
     lag: usize,
+    /// The window holds the concepts of the words (their semantic addresses), not their ids.
+    concepts: bool,
 }
 
 /// The words kept by the window: the longest word context.
@@ -292,17 +297,32 @@ impl Words {
 
     /// The keys of the contexts of the last 2, 3 and 4 words with the tail, as orders
     /// `ORDERS …` of the mixer (bound by permutation and XOR, apart from the unit contexts).
+    /// With concepts ([`Mind::set_concepts`]): the concept of the last word (3 digits), of the
+    /// last 2 words (3 digits), of the last 3 words (2 digits), with the tail.
     fn keys(&self) -> impl Iterator<Item = (i8, u64)> + '_ {
         let t = unit_vector(self.tail).rotate_left(29);
         let lag = self.lag;
+        let concepts = self.concepts;
         (2..=WORDS_KEPT)
             .filter(move |&k| self.last.len() >= k + lag)
             .map(move |k| {
                 let mut acc = t;
-                for (i, &id) in self.last.iter().rev().skip(lag).take(k).enumerate() {
-                    acc ^= unit_vector(id).rotate_left((11 * i + 3) as u32);
+                let (n, digits) = match (concepts, k) {
+                    (false, _) => (k, 0),
+                    (true, 4) => (3, 2),
+                    (true, _) => (k - 1, 3),
+                };
+                for (i, &id) in self.last.iter().rev().skip(lag).take(n).enumerate() {
+                    let v = if concepts {
+                        let a = u16::try_from(id).unwrap_or(crate::concepts::NONE);
+                        u32::from(crate::concepts::prefix(a, digits)) | 0x8000_0000
+                    } else {
+                        id
+                    };
+                    acc ^= unit_vector(v).rotate_left((11 * i + 3) as u32);
                 }
-                let key = mix64(acc ^ (k as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
+                let salt = if concepts { 0x5bd1_e995 } else { 0 };
+                let key = mix64(acc ^ (k as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ salt);
                 ((crate::mixer::ORDERS + k - 2) as i8, key)
             })
     }
@@ -412,6 +432,7 @@ impl Mind {
             mixed: false,
             words: false,
             window: Words::default(),
+            concepts: BTreeMap::new(),
         }
     }
 
@@ -427,6 +448,32 @@ impl Mind {
     /// window itself). Not saved.
     pub fn set_words_lag(&mut self, lag: usize) {
         self.window.lag = lag;
+    }
+
+    /// Puts the concepts of the words in the window over words (plan P1, 0.9.12): the window
+    /// holds the semantic octal address of each word ([`crate::concepts`]; `NONE` for the words
+    /// not in `map`) and its contexts are made of concepts ([`Mind::set_words`] is turned on).
+    /// An empty map turns the concepts off. Not saved; encoder and decoder must agree.
+    pub fn set_concepts(&mut self, map: BTreeMap<String, u16>) {
+        self.window.concepts = !map.is_empty();
+        if !map.is_empty() {
+            self.words = true;
+        }
+        self.concepts = map;
+    }
+
+    /// What the window holds for a unit: the concept of a word (with concepts) or the id.
+    fn window_id(&self, id: Option<u32>, unit: &str) -> u32 {
+        if self.window.concepts && is_word_unit(unit) {
+            u32::from(
+                self.concepts
+                    .get(unit)
+                    .copied()
+                    .unwrap_or(crate::concepts::NONE),
+            )
+        } else {
+            id.unwrap_or(u32::MAX)
+        }
     }
 
     /// Whether the attention window over words is on ([`Mind::set_words`]).
@@ -552,7 +599,7 @@ impl Mind {
                     history.remove(0);
                 }
                 if self.words {
-                    window.push(id.unwrap_or(u32::MAX), is_word_unit(unit));
+                    window.push(self.window_id(id, unit), is_word_unit(unit));
                 }
                 continue;
             }
@@ -649,7 +696,7 @@ impl Mind {
                 history.remove(0);
             }
             if self.words {
-                window.push(id.unwrap_or(u32::MAX), is_word_unit(unit));
+                window.push(self.window_id(id, unit), is_word_unit(unit));
             }
         }
         r
@@ -924,7 +971,8 @@ impl Mind {
             self.history.remove(0);
         }
         if self.words {
-            self.window.push(id, is_word_unit(unit));
+            let w = self.window_id(Some(id), unit);
+            self.window.push(w, is_word_unit(unit));
         }
     }
 
@@ -1173,7 +1221,8 @@ impl Mind {
                 self.history.remove(0);
             }
             if self.words {
-                self.window.push(id, is_word_unit(unit));
+                let w = self.window_id(Some(id), unit);
+                self.window.push(w, is_word_unit(unit));
             }
             if obs.len() >= 1 << 22 {
                 flush(self, &mut obs);
@@ -1854,6 +1903,61 @@ mod tests {
         );
         assert_eq!(a.window, b.window);
         // The control: the window adds contexts to the table.
+        let mut c = Mind::new();
+        c.set_mixer(true);
+        c.read(&text);
+        assert!(a.contexts.occupied() > c.contexts.occupied());
+    }
+
+    /// The concepts in the window (plan P1): encoder and decoder agree, bulk learning and
+    /// reading put the same contexts in the table, and words of one concept give one context.
+    #[test]
+    fn the_concepts_code_and_learn_alike() {
+        let text = format!("{TEXT} {TEXT}, e poi ancora: {TEXT}");
+        let map: BTreeMap<String, u16> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| (w.to_string(), (w.len() % 8) as u16 * 9))
+            .collect();
+        let on = |m: &mut Mind| {
+            m.set_mixer(true);
+            m.set_concepts(map.clone());
+        };
+        let mut e = Mind::new();
+        on(&mut e);
+        assert!(e.words());
+        let (bytes, _) = e.encode(&text);
+        let mut d = Mind::new();
+        on(&mut d);
+        assert_eq!(d.decode(&bytes).unwrap(), text);
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        on(&mut a);
+        on(&mut b);
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert_eq!(
+            arenas_but(&a, &["see", "state", "mixer"]),
+            arenas_but(&b, &["see", "state", "mixer"])
+        );
+        assert_eq!(a.window, b.window);
+        // Two windows whose last words differ only in the third digit of their concept: the
+        // contexts at 3 digits differ, the context of 3 words at 2 digits is the same.
+        let mut x = Words {
+            concepts: true,
+            ..Words::default()
+        };
+        let mut y = x.clone();
+        for (u, v) in [(0o11, 0o11), (0o22, 0o22), (0o33, 0o33), (0o144, 0o744)] {
+            x.push(u, true);
+            y.push(v, true);
+        }
+        let (kx, ky): (Vec<_>, Vec<_>) = (x.keys().collect(), y.keys().collect());
+        assert_eq!(kx.len(), 3);
+        assert_ne!(kx[0], ky[0]);
+        assert_ne!(kx[1], ky[1]);
+        assert_eq!(kx[2], ky[2]);
+        // Off, the same mind has fewer contexts.
         let mut c = Mind::new();
         c.set_mixer(true);
         c.read(&text);

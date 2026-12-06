@@ -266,6 +266,11 @@ pub struct Settings {
     /// `Some(8)` the control (a window of words that skips the last 8), `None` off. Only with
     /// the mixer; the trained, frozen and cold minds alike.
     pub words: Option<usize>,
+    /// The concepts of the words in the window (0.9.12, plan P1): `Some(false)` on, `Some(true)`
+    /// the control (addresses made from permuted signatures), `None` off. The addresses are
+    /// learned from the first [`CONCEPT_BYTES`] of the training works. Only with the mixer;
+    /// the trained, frozen and cold minds alike. Turns the window over words on.
+    pub concepts: Option<bool>,
     /// The mixer in training (0.9.12): before each training work is learned in bulk, the mixer
     /// learns on its first so many bytes, coded by the mind as it is (frozen, as a held-out
     /// work is measured); 0: off (bulk learning alone does not teach the mixer).
@@ -556,6 +561,78 @@ fn census_report(mind: &Mind, learned: &[&Work]) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// The training text read to learn the signatures of the concepts: 18 MB.
+pub const CONCEPT_BYTES: u64 = 18 << 20;
+
+/// The semantic octal address of the words (plan P1): signatures learned (window 4, positions,
+/// centred, 4096 units) on the first [`CONCEPT_BYTES`] of `works`, split by 8 for 3 levels.
+/// `control`: the signatures are permuted among the units first. Returns the map and a line.
+fn concept_map(
+    works: &[&Work],
+    control: bool,
+) -> std::io::Result<(std::collections::BTreeMap<String, u16>, String)> {
+    use monade_core::concepts::{addresses, DEPTH, NONE};
+    use monade_core::signature::{is_word, Counts, Dictionary, Learner};
+    let start = Instant::now();
+    let st = monade_core::signature::Settings {
+        top: 4096,
+        center: true,
+        ..Default::default()
+    };
+    let mut counts = Counts::default();
+    let mut used: Vec<&Work> = Vec::new();
+    let mut bytes = 0u64;
+    for (w, item) in works.iter().zip(prefetch(works)) {
+        if bytes >= CONCEPT_BYTES {
+            break;
+        }
+        let (_, text, _) = item?;
+        bytes += text.len() as u64;
+        counts.add_text(&text, st.keep);
+        used.push(w);
+    }
+    let mut learner = Learner::new(
+        Dictionary::top(&counts, st.top),
+        &monade_core::space::Space::genesis(),
+        st,
+    )
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    drop(counts);
+    for item in prefetch(&used) {
+        let (_, text, _) = item?;
+        learner.learn(&text);
+    }
+    let mut sigs = learner.signatures();
+    if control {
+        for i in (1..sigs.len()).rev() {
+            let j = (monade_core::mix::mix64(0xc0c ^ i as u64) % (i as u64 + 1)) as usize;
+            sigs.swap(i, j);
+        }
+    }
+    let dict = learner.dictionary();
+    let cands: Vec<u32> = (0..dict.len() as u32)
+        .filter(|&i| is_word(dict.unit(i)))
+        .collect();
+    let addr = addresses(&sigs, &cands, DEPTH);
+    let map: std::collections::BTreeMap<String, u16> = cands
+        .iter()
+        .filter(|&&c| addr[c as usize] != NONE)
+        .map(|&c| (dict.unit(c).to_string(), addr[c as usize]))
+        .collect();
+    let line = format!(
+        "{} ({} words, 512 concepts, signatures of the first {} MB of training, {} ms)",
+        if control {
+            "control: addresses of permuted signatures"
+        } else {
+            "on: concept of the last word, of the last 2 (3 digits), of the last 3 (2 digits)"
+        },
+        map.len(),
+        bytes >> 20,
+        start.elapsed().as_millis()
+    );
+    Ok((map, line))
+}
+
 /// Runs a bench; returns the report.
 pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     if s.mind.is_some() && s.save.is_some() {
@@ -586,6 +663,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     mind.set_near(s.near);
     mind.set_mixer(s.mixer);
     set_words(&mut mind, s.words);
+    let concepts = match s.concepts {
+        Some(control) if s.mixer => {
+            eprintln!("bench: learning the concepts of the words");
+            let (map, line) = concept_map(&training(&all), control)?;
+            mind.set_concepts(map.clone());
+            Some((map, line))
+        }
+        _ => None,
+    };
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
     let mut since_sleep = 0u64;
@@ -732,12 +818,18 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         cold_mind.set_near(near);
         cold_mind.set_mixer(mixer);
         set_words(&mut cold_mind, words);
+        if let Some((map, _)) = &concepts {
+            cold_mind.set_concepts(map.clone());
+        }
         let (coded, cold) = cold_mind.encode(&held_text);
         drop(cold_mind);
         let mut decoder = Mind::with_memory(cold_bytes);
         decoder.set_near(near);
         decoder.set_mixer(mixer);
         set_words(&mut decoder, words);
+        if let Some((map, _)) = &concepts {
+            decoder.set_concepts(map.clone());
+        }
         let decoded = decoder
             .decode(&coded)
             .map(|t| t == held_text)
@@ -809,11 +901,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             "vote with escapes"
         },
         match s.words {
+            None if concepts.is_some() => "concepts (below)".to_string(),
             None => "off".to_string(),
             Some(0) => "on (contexts of the last 2, 3, 4 words, test A)".to_string(),
             Some(l) => format!("control (the window skips the last {l} words)"),
         }
     );
+    if let Some((_, line)) = &concepts {
+        let _ = writeln!(out, "concepts    {line}");
+    }
     if s.tune > 0 {
         let _ = writeln!(
             out,
@@ -1024,6 +1120,7 @@ mod tests {
             mind,
             mixer: true,
             words: None,
+            concepts: None,
             tune: 0,
             save: None,
             census: false,
@@ -1080,6 +1177,7 @@ mod tests {
             mind: None,
             mixer: true,
             words: None,
+            concepts: None,
             tune: 0,
             save: Some(saved.clone()),
             census: true,
@@ -1153,6 +1251,7 @@ mod tests {
             mind: None,
             mixer: false,
             words: None,
+            concepts: None,
             tune: 0,
             save: None,
             census: false,
@@ -1234,6 +1333,7 @@ mod tests {
             mind: None,
             mixer: false,
             words: None,
+            concepts: None,
             tune: 0,
             save: None,
             census: false,

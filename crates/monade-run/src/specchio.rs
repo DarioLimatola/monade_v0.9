@@ -311,6 +311,7 @@ impl Specchio {
                 mind: None,
                 mixer: bench::MIXER_DEFAULT,
                 words: None,
+                concepts: None,
                 tune: 0,
                 save: None,
                 census: false,
