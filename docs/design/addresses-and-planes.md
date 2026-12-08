@@ -83,3 +83,31 @@ weights are integers, as everything else.
 **The Skeptic's caveat (recorded):** a 1:8 branching is a tree, not yet n-dimensional reasoning.
 Calling addresses "coordinates on learned axes" is a claim, and it holds only once tests such as
 T6 and R17 pass; until then the planes above 2 are a design.
+
+## 5. References: fixed 32-bit handles (Decided 2026-12-01)
+
+Pointers are free of the 1:8 rule (they are not divided into eight values). **Decided:** a
+reference is a **fixed 32-bit handle**, the stable identity of D1, never the plastic address.
+
+- **Width.** 32 bits for every reference stored in a record; no 8-bit or variable-width
+  classes. Slots stay fixed (one leaf = 8 ids), decoding has no branch, saves stay
+  deterministic. The code already works this way: links are `(unit id u32, score u8)`
+  (`table.rs`), `word::Ref` is a `u32`.
+- **Resolution.** handle → current address through a dense table indexed by the handle (an
+  array, not a hash: deterministic). A move rewrites one entry of the table: no chain of
+  forwards. The current address may be kept beside a handle as a hint, trusted only after a
+  check (as the parent index of a context record already is).
+- **Cost in MDL** is computed from the distance (common prefix of the two addresses), not
+  stored: a reference costs 32 bits in memory and `3 · (depth − lcp)` bits in the code length.
+- **Far and cross-lineage references** (two minds, the parliament) keep the 64-bit form of
+  structure v8 §10: 32 bits of handle + 32 bits of scope.
+- **Not now:** short relative classes (1–2 B by tree distance). Reopened only if the locality
+  test below shows strong, stable locality after learned splits.
+- **This supersedes** "address = identity" (structure v8, rule 5 and §6) for references, and
+  "at most one forward per structure": versioned addresses resolve through the table.
+
+**L1 — locality of links (Proposed).** For every link of a trained mind (memory ≤ 16 MB, small
+corpus), the histogram of the common octal prefix between the context and the unit it
+predicts. With hashed digits (today) the expected share with a common prefix of at least `k`
+digits is `8^−k` (12.5 % for 1, 1.6 % for 2): this is the control. Short references are worth
+reopening only if, after the first learned MDL split, the share with `lcp ≥ 2` is above 50 %.
