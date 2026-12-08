@@ -781,29 +781,74 @@ impl Mind {
     }
 
     /// The training of Logos (0.9.13): searches programs on the positions kept
-    /// ([`crate::logos::search`], an MDL choice confirmed on the second half) and puts the
-    /// accepted ones in the free slots of the plane of words (at most `max`). `shift` is the
-    /// control (targets moved: nothing should pass). Only between readings, never while
-    /// coding: encoder and decoder see the same programs.
+    /// ([`crate::logos::search`]: an MDL choice over the contexts of words the mind already
+    /// has, confirmed on the second half) among the candidates and the programs already in the
+    /// slots; the best (at most `max`) fill the slots of the plane of words. A program still
+    /// chosen keeps its slot; a slot that changes program starts again (its maps and weights in
+    /// the mixer). `shift` is the control (targets moved: nothing should pass). Only between
+    /// readings (training, sleep), never while coding: encoder and decoder see the same programs.
     pub fn train_logos(&mut self, shift: bool, max: usize) -> crate::logos::Search {
-        let free = crate::mixer::LOGOS_SLOTS
-            .saturating_sub(self.logos.len())
-            .min(max);
+        use crate::logos::{verify, words_program};
+        let max = max.min(crate::mixer::LOGOS_SLOTS);
         let from = self
             .logos_buffer
             .len()
             .saturating_sub(self.logos_keep.max(1));
-        let found = crate::logos::search(&self.logos_buffer[from..], shift, free);
-        for f in &found.found {
-            let slot = (0..crate::mixer::LOGOS_SLOTS as u8)
-                .find(|s| self.logos.iter().all(|l| l.slot != *s))
-                .unwrap_or(0);
-            self.logos.push(LogosSlot {
+        // The contexts of words of the mind, as programs, shortest first.
+        let base: Vec<crate::logos::Verified> = if self.window.concepts {
+            [(&[0u8][..], 3u8), (&[0, 1][..], 3), (&[0, 1, 2][..], 2)]
+        } else {
+            [
+                (&[0u8, 1][..], 0u8),
+                (&[0, 1, 2][..], 0),
+                (&[0, 1, 2, 3][..], 0),
+            ]
+        }
+        .iter()
+        .filter_map(|(p, d)| verify(&words_program(p, *d, true, 2)).ok())
+        .collect();
+        let kept: Vec<crate::logos::Verified> =
+            self.logos.iter().map(|l| l.program.clone()).collect();
+        let found = crate::logos::search(&self.logos_buffer[from..], &base, &kept, shift, max);
+        let chosen: Vec<&crate::logos::Found> = found.found.iter().collect();
+        let mut next: Vec<LogosSlot> = Vec::new();
+        for f in &chosen {
+            if let Some(old) = self.logos.iter().find(|l| l.program == f.program) {
+                next.push(LogosSlot {
+                    gain_q16: f.gain_q16,
+                    ..old.clone()
+                });
+            }
+        }
+        for f in &chosen {
+            if next.iter().any(|l| l.program == f.program) {
+                continue;
+            }
+            let Some(slot) =
+                (0..crate::mixer::LOGOS_SLOTS as u8).find(|s| next.iter().all(|l| l.slot != *s))
+            else {
+                break;
+            };
+            next.push(LogosSlot {
                 slot,
                 program: f.program.clone(),
                 gain_q16: f.gain_q16,
             });
         }
+        for slot in 0..crate::mixer::LOGOS_SLOTS as u8 {
+            let before = self
+                .logos
+                .iter()
+                .find(|l| l.slot == slot)
+                .map(|l| &l.program);
+            let after = next.iter().find(|l| l.slot == slot).map(|l| &l.program);
+            if before.is_some() && before != after {
+                self.mixer
+                    .reset_slot(crate::mixer::SLOTS + usize::from(slot));
+            }
+        }
+        next.sort_by_key(|l| l.slot);
+        self.logos = next;
         found
     }
 

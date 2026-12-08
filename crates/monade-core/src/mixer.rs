@@ -703,6 +703,36 @@ impl Mixer {
         }
     }
 
+    /// A context slot starts again (its context changed meaning: a new program of Logos in
+    /// it): its rows of the maps go back to their first values, the weights of its input slot
+    /// back to the starting weight. Other slots keep what they learned.
+    pub(crate) fn reset_slot(&mut self, o: usize) {
+        let lv = self.levels;
+        if o >= lv.slots() {
+            return;
+        }
+        let fresh = Mixer::with_levels(lv);
+        let rd = CLASSES * 2 * 256;
+        self.digits.0[o * rd..(o + 1) * rd].copy_from_slice(&fresh.digits.0[o * rd..(o + 1) * rd]);
+        let rf = 2 * 256;
+        self.flag.0[o * rf..(o + 1) * rf].copy_from_slice(&fresh.flag.0[o * rf..(o + 1) * rf]);
+        let i = lv.input(o);
+        for ws in [
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.wf,
+            &mut self.w3,
+            &mut self.w4,
+            &mut self.wf2,
+        ] {
+            let n = ws.n;
+            for set in 0..ws.w.len() / n.max(1) {
+                ws.w[set * n + 2 * i] = W0;
+                ws.w[set * n + 2 * i + 1] = W0;
+            }
+        }
+    }
+
     /// The levels of this mixer.
     pub fn levels(&self) -> Levels {
         self.levels

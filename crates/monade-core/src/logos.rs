@@ -590,11 +590,13 @@ fn isqrt(x: u64) -> u64 {
     r
 }
 
-/// Searches the programs of [`candidates`] that predict the next word of `buffer` (window,
-/// next word) better than the context of the last 2 words, as an MDL choice:
+/// Searches the programs of [`candidates`] (and the programs `kept`, already in the slots)
+/// that predict the next word of `buffer` (window, next word) better than the contexts of
+/// words the mind already has (`base`, shortest first), as an MDL choice:
 ///
-/// - every model is a code: Witten-Bell over the context of the last 2 words, over the
-///   frequency of the words, counts updated only after each position (prequential);
+/// - every model is a code: Witten-Bell over each context of `base` in turn, over the
+///   frequency of the words, counts updated only after each position (prequential); a
+///   program is one more context above them (its gain is marginal);
 /// - the gain of a program is the bits it saves over that code, minus its length
 ///   ([`Verified::bits`]);
 /// - the first half chooses a shortlist; the second half confirms: a program is accepted if
@@ -604,7 +606,13 @@ fn isqrt(x: u64) -> u64 {
 ///
 /// `shift` is the control: the next word is taken half a buffer away, so nothing should pass.
 /// Deterministic: fixed order, fixed hasher, integers only.
-pub fn search(buffer: &[(Window, u32)], shift: bool, max: usize) -> Search {
+pub fn search(
+    buffer: &[(Window, u32)],
+    base: &[Verified],
+    kept: &[Verified],
+    shift: bool,
+    max: usize,
+) -> Search {
     let n = buffer.len();
     let mut out = Search {
         positions: n,
@@ -627,28 +635,31 @@ pub fn search(buffer: &[(Window, u32)], shift: bool, max: usize) -> Search {
         distinct.insert(target(i), ());
     });
     let u = distinct.len() as u64 + 1;
-    let base_prog = verify(&words_program(&[0, 1], 0, true, 2)).ok();
     let mut uni = crate::mix::fixed_map::<u32, u64>();
-    let mut base = Counts::default();
+    let mut models: Vec<Counts> = base.iter().map(|_| Counts::default()).collect();
     let mut back = Vec::with_capacity(n);
     let mut base_cost = Vec::with_capacity(n);
     for (i, (w, _)) in buffer.iter().enumerate() {
         let y = target(i);
         let c = uni.get(&y).copied().unwrap_or(0);
-        let p0 = ((2 * c + 1) << 32) / (2 * i as u64 + u);
-        let key = base_prog.as_ref().and_then(|p| p.run(w));
-        let pb = base.p(key, y, p0);
-        back.push(pb);
-        base_cost.push(crate::mix::cost_q16(pb, 1 << 32) as i64);
+        let mut p = ((2 * c + 1) << 32) / (2 * i as u64 + u);
+        let keys: Vec<Option<u64>> = base.iter().map(|b| b.run(w)).collect();
+        for (m, &key) in models.iter().zip(&keys) {
+            p = m.p(key, y, p);
+        }
+        back.push(p);
+        base_cost.push(crate::mix::cost_q16(p, 1 << 32) as i64);
         *uni.entry(y).or_insert(0) += 1;
-        base.add(key, y);
+        for (m, key) in models.iter_mut().zip(keys) {
+            m.add(key, y);
+        }
     }
-    let all = candidates();
+    let mut all: Vec<Verified> = kept.to_vec();
+    all.extend(candidates().iter().filter_map(|c| verify(c).ok()));
     out.tried = all.len();
     let half = n / 2;
-    let mut scored: Vec<(i64, usize, Verified, Vec<i64>)> = Vec::new();
-    for (ci, code) in all.iter().enumerate() {
-        let Ok(prog) = verify(code) else { continue };
+    // The candidates in parallel, in fixed chunks: the result does not depend on the threads.
+    let score = |prog: &Verified| {
         let mut m = Counts::default();
         let mut gains = Vec::with_capacity(n);
         for (i, (w, _)) in buffer.iter().enumerate() {
@@ -659,9 +670,26 @@ pub fn search(buffer: &[(Window, u32)], shift: bool, max: usize) -> Search {
             m.add(key, y);
         }
         let cost = (prog.bits() << 16) as i64;
-        let a: i64 = gains[..half].iter().sum::<i64>() - cost;
-        scored.push((a, ci, prog, gains));
-    }
+        (gains[..half].iter().sum::<i64>() - cost, gains)
+    };
+    let chunk = all.len().div_ceil(8).max(1);
+    let parts: Vec<Vec<(i64, Vec<i64>)>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = all
+            .chunks(chunk)
+            .map(|c| sc.spawn(move || c.iter().map(score).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut scored: Vec<(i64, usize, Verified, Vec<i64>)> = parts
+        .into_iter()
+        .flatten()
+        .zip(all)
+        .enumerate()
+        .map(|(ci, ((a, gains), prog))| (a, ci, prog, gains))
+        .collect();
     scored.sort_by_key(|s| (core::cmp::Reverse(s.0), s.1));
     scored.truncate(SHORTLIST);
     let price = (crate::mix::log2_q16(out.tried as u64)) as i64;
@@ -818,7 +846,8 @@ mod tests {
                 (w, ids[i])
             })
             .collect();
-        let s = search(&buffer, false, 4);
+        let base = [verify(&words_program(&[0, 1], 0, true, 2)).unwrap()];
+        let s = search(&buffer, &base, &[], false, 4);
         assert!(!s.found.is_empty());
         let reads: Vec<u8> = s.found[0]
             .program
@@ -828,9 +857,14 @@ mod tests {
             .map(|i| i.d[3])
             .collect();
         assert!(reads.contains(&2), "{reads:?}");
-        assert!(search(&buffer, true, 4).found.is_empty());
+        assert!(search(&buffer, &base, &[], true, 4).found.is_empty());
         // Deterministic.
-        assert_eq!(search(&buffer, false, 4), s);
+        assert_eq!(search(&buffer, &base, &[], false, 4), s);
+        // A program kept in a slot is tried again: still found.
+        let kept = [s.found[0].program.clone()];
+        let again = search(&buffer, &base, &kept, false, 4);
+        assert_eq!(again.found[0].program, kept[0]);
+        assert_eq!(again.tried, s.tried + 1);
     }
 
     #[test]

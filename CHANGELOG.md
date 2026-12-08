@@ -27,6 +27,11 @@
   targets (nothing should pass); `ordinary` puts 4 contexts written by the author in the same
   slots (control of capacity). Programs are saved in the new arena `logos` (optional: minds
   saved before read with no programs). Never trained while coding.
+- **Logos learns along the training (Dario, 2026-12-08):** the search runs on the last 65,536
+  words, against all the contexts of words the mind already has (the gain is marginal), and
+  again at every sleep (`--sleep-every`): the programs in the slots compete with every
+  candidate; a slot that changes program starts again in the mixer (`Mixer::reset_slot`). The
+  bench defaults to two levels with Logos (`--levels 1` or `--logos no` to turn them off).
 
 ## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
 

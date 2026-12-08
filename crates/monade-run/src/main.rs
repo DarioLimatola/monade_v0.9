@@ -40,7 +40,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 1|2] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run compare A B
@@ -839,6 +839,7 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         per_work: a.flag("per-work").map(PathBuf::from),
         tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
         logos: match a.flag("logos") {
+            None if a.flag("levels") != Some("1") => bench::Logos::Yes,
             None | Some("no") => bench::Logos::No,
             Some("yes") => bench::Logos::Yes,
             Some("control") => bench::Logos::Control,
@@ -851,8 +852,8 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         },
         logos_bytes: number(a, "logos-mb")?.map_or(bench::LOGOS_BYTES, |mb| mb << 20),
         levels: match a.flag("levels") {
-            None | Some("1") => monade_core::mixer::Levels::One,
-            Some("2") => monade_core::mixer::Levels::Two,
+            Some("1") => monade_core::mixer::Levels::One,
+            None | Some("2") => monade_core::mixer::Levels::Two,
             Some(_) => return Err(CliError::Usage("--levels is 1 or 2".into())),
         },
         skip_redundant: match a.flag("redundant") {

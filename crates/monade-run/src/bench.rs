@@ -321,7 +321,7 @@ pub enum Logos {
 }
 
 /// The positions kept for the search of Logos.
-pub const LOGOS_POSITIONS: usize = 16_384;
+pub const LOGOS_POSITIONS: usize = 65_536;
 /// The training text read before the search of Logos, by default.
 pub const LOGOS_BYTES: u64 = 2 << 20;
 
@@ -867,7 +867,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     if s.mind.is_none() {
         mind.set_levels(s.levels);
     }
-    if s.logos != Logos::No && mind.levels() != monade_core::mixer::Levels::Two {
+    if s.logos != Logos::No && s.mind.is_none() && mind.levels() != monade_core::mixer::Levels::Two
+    {
         return Err(std::io::Error::other("--logos needs --levels 2"));
     }
     match s.logos {
@@ -879,6 +880,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         _ => {}
     }
     let mut logos_search: Option<(monade_core::logos::Search, u64, u128)> = None;
+    let mut logos_searches = 0u64;
+    let logos_learns = matches!(s.logos, Logos::Yes | Logos::Control) && s.mind.is_none();
     set_words(&mut mind, s.words);
     let mut concepts = match s.concepts {
         Some(mode) if s.mixer => {
@@ -940,11 +943,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.tune_mixer(&text[..end]);
         }
         let r = mind.learn_bulk(&text);
-        if matches!(s.logos, Logos::Yes | Logos::Control)
-            && logos_search.is_none()
-            && s.mind.is_none()
-            && read_bytes >= s.logos_bytes
-        {
+        if logos_learns && logos_search.is_none() && read_bytes >= s.logos_bytes {
             eprintln!(
                 "bench: Logos search on {} positions",
                 mind.logos_positions()
@@ -952,7 +951,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             let t = Instant::now();
             let found =
                 mind.train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
-            mind.set_logos_keep(0);
+            logos_searches += 1;
             logos_search = Some((found, read_bytes, t.elapsed().as_millis()));
         }
         if let Some((run, _)) = &mut concepts {
@@ -977,6 +976,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 mind.sleep();
                 sleeps += 1;
                 since_sleep = 0;
+                // Logos learns at every sleep after the first search: the programs in the
+                // slots are tried again against all the candidates.
+                if logos_learns && logos_search.is_some() {
+                    let t = Instant::now();
+                    let found = mind
+                        .train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
+                    logos_searches += 1;
+                    logos_search = Some((found, read_bytes, t.elapsed().as_millis()));
+                }
                 if let Some((run, _)) = &concepts {
                     if s.concept_reorganize {
                         reorganized.0 += 1;
@@ -986,6 +994,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             }
         }
     }
+    mind.set_logos_keep(0);
     let evicted = mind.evicted();
     let train_ms = start.elapsed().as_millis();
     eprintln!("bench: training complete in {} ms", train_ms);
@@ -1215,20 +1224,22 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         (Some((found, at, ms)), mode) => {
             let _ = writeln!(
                 out,
-                "logos       {}search after {} MB of training: {} programs tried on {} positions (MDL, chosen on the first half, confirmed on the second, price log2 K) · {} accepted · {ms} ms",
+                "logos       {}{logos_searches} searches (after {} MB, then at every sleep); the last at {} MB: {} programs tried on {} positions (MDL over the contexts of words, chosen on the first half, confirmed on the second, price log2 K) · {} accepted · {ms} ms",
                 if mode == Logos::Control { "CONTROL (targets moved) " } else { "" },
+                s.logos_bytes >> 20,
                 at >> 20,
                 found.tried,
                 found.positions,
                 found.found.len()
             );
-            for f in &found.found {
+            for l in mind.logos() {
                 let _ = writeln!(
                     out,
-                    "logos         {} · {} bits saved on the second half beyond its cost ({} bits)",
-                    describe_logos(&f.program),
-                    f.gain_q16 >> 16,
-                    f.program.bits()
+                    "logos         slot {} · {} · {} bits saved on the second half beyond its cost ({} bits)",
+                    l.slot,
+                    describe_logos(&l.program),
+                    l.gain_q16 >> 16,
+                    l.program.bits()
                 );
             }
         }
