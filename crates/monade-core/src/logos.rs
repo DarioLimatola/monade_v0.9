@@ -578,6 +578,24 @@ pub fn candidates() -> Vec<Vec<Instr>> {
     out
 }
 
+/// Weights of the adaptive mixtures, Q16: one half, and the start of a program.
+const LAMBDA_HALF: u32 = 1 << 15;
+const LAMBDA_START: u32 = 1 << 12;
+
+/// The mixture `(1 − λ) a + λ b` of two probabilities (Q32), `λ` in Q16.
+fn mix2(a: u64, b: u64, lam: u32) -> u64 {
+    let l = u128::from(lam);
+    (((u128::from(a) * ((1 << 16) - l)) + u128::from(b) * l) >> 16).max(1) as u64
+}
+
+/// One online step of the weight of a mixture on the log-likelihood (gradient
+/// `(b − a) / mixture`, rate 1/256), integers only.
+fn adapt(lam: u32, a: u64, b: u64, mixed: u64) -> u32 {
+    let d = ((i128::from(b) - i128::from(a)) << 16) / i128::from(mixed.max(1));
+    let d = d.clamp(-(8 << 16), 8 << 16) >> 8;
+    (i128::from(lam) + d).clamp(0, 1 << 16) as u32
+}
+
 /// The integer square root.
 fn isqrt(x: u64) -> u64 {
     if x < 2 {
@@ -639,14 +657,21 @@ pub fn search(
     let mut models: Vec<Counts> = base.iter().map(|_| Counts::default()).collect();
     let mut back = Vec::with_capacity(n);
     let mut base_cost = Vec::with_capacity(n);
+    // The base is calibrated: an adaptive mixture of the frequency of the words and of the
+    // contexts of words, so a candidate cannot gain only by smoothing a base that trusts sparse
+    // contexts too much (the control of 2026-12-08 failed for that reason).
+    let mut lam0 = LAMBDA_HALF;
     for (i, (w, _)) in buffer.iter().enumerate() {
         let y = target(i);
         let c = uni.get(&y).copied().unwrap_or(0);
-        let mut p = ((2 * c + 1) << 32) / (2 * i as u64 + u);
+        let p_uni = ((2 * c + 1) << 32) / (2 * i as u64 + u);
+        let mut p_chain = p_uni;
         let keys: Vec<Option<u64>> = base.iter().map(|b| b.run(w)).collect();
         for (m, &key) in models.iter().zip(&keys) {
-            p = m.p(key, y, p);
+            p_chain = m.p(key, y, p_chain);
         }
+        let p = mix2(p_uni, p_chain, lam0);
+        lam0 = adapt(lam0, p_uni, p_chain, p);
         back.push(p);
         base_cost.push(crate::mix::cost_q16(p, 1 << 32) as i64);
         *uni.entry(y).or_insert(0) += 1;
@@ -662,10 +687,15 @@ pub fn search(
     let score = |prog: &Verified| {
         let mut m = Counts::default();
         let mut gains = Vec::with_capacity(n);
+        // The program joins the base in an adaptive mixture that starts almost without it:
+        // it gains only where its context predicts better than the base.
+        let mut lam = LAMBDA_START;
         for (i, (w, _)) in buffer.iter().enumerate() {
             let y = target(i);
             let key = prog.run(w);
-            let p = m.p(key, y, back[i]);
+            let pc = m.p(key, y, back[i]);
+            let p = mix2(back[i], pc, lam);
+            lam = adapt(lam, back[i], pc, p);
             gains.push(base_cost[i] - crate::mix::cost_q16(p, 1 << 32) as i64);
             m.add(key, y);
         }
@@ -865,6 +895,48 @@ mod tests {
         let again = search(&buffer, &base, &kept, false, 4);
         assert_eq!(again.found[0].program, kept[0]);
         assert_eq!(again.tried, s.tried + 1);
+    }
+
+    /// The control on words with no rule (Zipf-like, independent) and sparse contexts of words
+    /// in the base: the targets moved must give nothing, even to coarse contexts (concepts at
+    /// 1 digit), which only smooth a base that is not calibrated (Dario's run, 2026-12-08).
+    #[test]
+    fn the_control_accepts_nothing_on_words_without_rules() {
+        let n = MIN_POSITIONS * 2;
+        let mut x = 777u64;
+        let mut ids = Vec::with_capacity(n + 8);
+        for _ in 0..n + 8 {
+            x = mix64(x);
+            // Zipf-like: small ids far more often.
+            let r = (x >> 40) % 4096 + 1;
+            ids.push((4096 / r) as u32);
+        }
+        let concept = |id: u32| (mix64(u64::from(id)) % 512) as u16;
+        let buffer: Vec<(Window, u32)> = (8..n + 8)
+            .map(|i| {
+                let mut w = Window {
+                    len: 8,
+                    ..Window::default()
+                };
+                for p in 0..8 {
+                    w.ids[p] = ids[i - 1 - p];
+                    w.concepts[p] = concept(ids[i - 1 - p]);
+                }
+                (w, ids[i])
+            })
+            .collect();
+        let base: Vec<Verified> = [(&[0u8][..], 3u8), (&[0, 1][..], 3), (&[0, 1, 2][..], 2)]
+            .iter()
+            .map(|(p, d)| verify(&words_program(p, *d, true, 2)).unwrap())
+            .collect();
+        let s = search(&buffer, &base, &[], true, 4);
+        assert!(
+            s.found.is_empty(),
+            "{:?}",
+            s.found.iter().map(|f| f.gain_q16 >> 16).collect::<Vec<_>>()
+        );
+        let s = search(&buffer, &base, &[], false, 4);
+        assert!(s.found.is_empty(), "no rule: nothing to find");
     }
 
     #[test]
