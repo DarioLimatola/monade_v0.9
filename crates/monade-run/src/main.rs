@@ -40,7 +40,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--per-work FILE]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 1|2] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run compare A B
@@ -95,6 +95,8 @@ USAGE
            in megabytes (for the curve of bits per character against memory);
            --census yes: after training, where the table's bytes go and the contexts
            of each order along the training text (phase 0 of the memory plan);
+           --redundant skip: a measure (0.9.12): the mixer leaves out the single
+           contexts whose unit is their parent's first guess, as if pruned;
            --save M: saves the trained mind in M right after training, before any
            held-out work is read, with the list of the works learned, as a new
            generation (the previous one is kept; a lost or corrupt mind in M is
@@ -359,6 +361,10 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "tune-mixer",
                     "memory-mb",
                     "census",
+                    "redundant",
+                    "levels",
+                    "logos",
+                    "logos-mb",
                 ],
                 0,
             )?;
@@ -832,6 +838,28 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         groups: yes_no(a, "groups", true)?,
         per_work: a.flag("per-work").map(PathBuf::from),
         tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
+        logos: match a.flag("logos") {
+            None | Some("no") => bench::Logos::No,
+            Some("yes") => bench::Logos::Yes,
+            Some("control") => bench::Logos::Control,
+            Some("ordinary") => bench::Logos::Ordinary,
+            Some(_) => {
+                return Err(CliError::Usage(
+                    "--logos is yes, no, control or ordinary".into(),
+                ))
+            }
+        },
+        logos_bytes: number(a, "logos-mb")?.map_or(bench::LOGOS_BYTES, |mb| mb << 20),
+        levels: match a.flag("levels") {
+            None | Some("1") => monade_core::mixer::Levels::One,
+            Some("2") => monade_core::mixer::Levels::Two,
+            Some(_) => return Err(CliError::Usage("--levels is 1 or 2".into())),
+        },
+        skip_redundant: match a.flag("redundant") {
+            None | Some("keep") => false,
+            Some("skip") => true,
+            Some(_) => return Err(CliError::Usage("--redundant is keep or skip".into())),
+        },
     };
     bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
 }

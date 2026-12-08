@@ -410,6 +410,9 @@ fn load_gen(dir: &Path) -> Result<Mind, MindStoreError> {
     let entries = manifest(dir)?;
     let mut mind = Mind::new();
     for name in Mind::ARENAS {
+        if Mind::OPTIONAL_ARENAS.contains(&name) && !entries.iter().any(|e| e.name == name) {
+            continue;
+        }
         let e = entries.iter().find(|e| e.name == name).ok_or_else(|| {
             MindStoreError::Invalid(format!(
                 "arena {name} missing: this mind was saved by an older Monade (v{} needs it); \

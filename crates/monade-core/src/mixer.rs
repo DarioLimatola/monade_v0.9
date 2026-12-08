@@ -58,6 +58,27 @@ pub const SLOTS: usize = ORDERS + WORD_ORDERS;
 pub const PLANES: usize = 0;
 /// Inputs of one decision: per order an adaptive map and a direct estimate, the planes, a bias.
 pub const INPUTS: usize = 2 * SLOTS + PLANES + 1;
+/// Slots of programmed keys (Logos) in the plane of words (0.9.13, two levels).
+pub const LOGOS_SLOTS: usize = 4;
+/// Every context slot of a chain with two levels: the orders, the words, the programmed keys.
+pub const SLOTS_MAX: usize = SLOTS + LOGOS_SLOTS;
+/// Input slots of one plane with two levels: 8 (units: orders 0 … 6 and the longer of 7, 8;
+/// words: the last 2, 3, 4 words, the group, the programmed keys).
+pub const PLANE_SLOTS: usize = 8;
+/// Inputs of one decision with two levels: two planes of 8 slots, two inputs each, a bias.
+pub const INPUTS2: usize = 2 * 2 * PLANE_SLOTS + 1;
+/// The longest input vector.
+const INPUTS_MAX: usize = if INPUTS2 > INPUTS { INPUTS2 } else { INPUTS };
+/// Mixers of the first level with two levels: top order × decision, top order × bucket,
+/// top word slot × decision, selector (first digit of the concept of the last word) × decision.
+pub const FIRST: usize = 4;
+/// Values of the top word slot (0: none, 1 … 8) and of the selector (0 … 7, 8: none).
+const WTOPS: usize = PLANE_SLOTS + 1;
+const SELS: usize = 9;
+/// The order of the chain entry that carries the selector (not a context).
+pub const SELECTOR: i8 = -2;
+/// Learning rate of the final mixer.
+const LR_FINAL: i32 = 2;
 /// Classes of the decision number in the maps of the digits.
 const CLASSES: usize = 16;
 /// The count limit of the adaptive maps (their rate falls to 1/limit).
@@ -74,12 +95,58 @@ const APM_RATE: i32 = 7;
 const SETS1: usize = ORDERS * 8;
 const SETS2: usize = ORDERS * 16;
 const SETS_FLAG: usize = ORDERS * 2;
-const MAP_DIGITS: usize = SLOTS * CLASSES * 2 * 256;
-const MAP_FLAG: usize = SLOTS * 2 * 256;
 /// The bits of a tag.
 const TAG_BITS: usize = 64;
-/// Version of the saved arena.
+/// Version of the saved arena (one level).
 const VERSION: u32 = 3;
+/// Version of the saved arena with two levels.
+const VERSION2: u32 = 4;
+
+/// The levels of the neural part of the mixer (0.9.13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Levels {
+    /// One level (0.9.8 … 0.9.12): 13 slots, two mixers averaged.
+    #[default]
+    One,
+    /// Two levels: two planes of 8 slots (units, words); a first level of [`FIRST`] mixers
+    /// with different selectors, all on every input; a final mixer that learns to join them
+    /// (grammar rule 7: the plane of words predicts the same decision as the plane of units).
+    Two,
+}
+
+impl Levels {
+    /// The context slots (rows of the maps).
+    const fn slots(self) -> usize {
+        match self {
+            Levels::One => SLOTS,
+            Levels::Two => SLOTS_MAX,
+        }
+    }
+    /// The inputs of one decision.
+    const fn inputs(self) -> usize {
+        match self {
+            Levels::One => INPUTS,
+            Levels::Two => INPUTS2,
+        }
+    }
+    /// The input slot of context slot `o`.
+    const fn input(self, o: usize) -> usize {
+        match self {
+            Levels::One => o,
+            Levels::Two => {
+                if o < ORDERS {
+                    if o < PLANE_SLOTS {
+                        o
+                    } else {
+                        PLANE_SLOTS - 1
+                    }
+                } else {
+                    PLANE_SLOTS + o - ORDERS
+                }
+            }
+        }
+    }
+}
 
 /// Squash: the logistic of `d / 256`, as a 12-bit probability (`1 … 4095`, table and
 /// interpolation, integers only).
@@ -272,19 +339,38 @@ impl Map {
 struct Weights {
     w: Vec<i32>,
     lr: i32,
+    /// Inputs of a set.
+    n: usize,
+    /// The first input that is not a pair of a slot (the planes, the bias).
+    from: usize,
 }
 
 impl Weights {
-    fn new(sets: usize, lr: i32) -> Weights {
+    fn sized(sets: usize, n: usize, from: usize, lr: i32) -> Weights {
         Weights {
-            w: vec![W0; sets * INPUTS],
+            w: vec![W0; sets * n],
             lr,
+            n,
+            from,
         }
     }
-    /// The weighted sum of the inputs (only the two of every order in `mask`, the planes and
+    /// A mixer of mixers: `k` inputs that start at the average, a bias that starts at 0.
+    fn joining(sets: usize, k: usize, lr: i32) -> Weights {
+        let mut w = Weights::sized(sets, k + 1, 0, lr);
+        for (i, x) in w.w.iter_mut().enumerate() {
+            *x = if i % (k + 1) == k {
+                0
+            } else {
+                (1 << 16) / k as i32
+            };
+        }
+        w
+    }
+    /// The weighted sum of the inputs (only the two of every slot in `mask`, the planes and
     /// the bias can be non-zero), Q8.
-    fn dot(&self, set: usize, x: &[i16; INPUTS], mask: u16) -> i32 {
-        let w = &self.w[set * INPUTS..(set + 1) * INPUTS];
+    fn dot(&self, set: usize, x: &[i16; INPUTS_MAX], mask: u16) -> i32 {
+        let n = self.n;
+        let w = &self.w[set * n..(set + 1) * n];
         let mut s = 0i64;
         let mut m = mask;
         while m != 0 {
@@ -292,15 +378,16 @@ impl Weights {
             s += i64::from(x[i]) * i64::from(w[i]) + i64::from(x[i + 1]) * i64::from(w[i + 1]);
             m &= m - 1;
         }
-        for i in 2 * SLOTS..INPUTS {
+        for i in self.from..n {
             s += i64::from(x[i]) * i64::from(w[i]);
         }
         (s >> 16).clamp(-2047, 2047) as i32
     }
     /// One step of gradient: a zero input changes nothing, so only those of `mask` move.
-    fn update(&mut self, set: usize, x: &[i16; INPUTS], mask: u16, err: i32) {
+    fn update(&mut self, set: usize, x: &[i16; INPUTS_MAX], mask: u16, err: i32) {
         let e = err * self.lr;
-        let w = &mut self.w[set * INPUTS..(set + 1) * INPUTS];
+        let n = self.n;
+        let w = &mut self.w[set * n..(set + 1) * n];
         let step = |w: &mut i32, x: i16| {
             *w = (*w + ((i32::from(x) * e + (1 << 13)) >> 14)).clamp(-W_MAX, W_MAX);
         };
@@ -311,7 +398,7 @@ impl Weights {
             step(&mut w[i + 1], x[i + 1]);
             m &= m - 1;
         }
-        for i in 2 * SLOTS..INPUTS {
+        for i in self.from..n {
             step(&mut w[i], x[i]);
         }
     }
@@ -495,26 +582,20 @@ impl Sink for Probe {
 pub(crate) struct Decision {
     flag: bool,
     y: u8,
-    x: [i16; INPUTS],
+    x: [i16; INPUTS_MAX],
     mask: u16,
-    cells: [u32; SLOTS],
-    s1: u16,
-    s2: u16,
-    d1: i32,
-    d2: i32,
+    cells: [u32; SLOTS_MAX],
+    /// The weight sets of the first level (two levels: [`FIRST`] of them; one level: 2).
+    s: [u16; FIRST],
+    /// Their outputs (stretched, Q8).
+    d: [i32; FIRST],
+    /// The set of the final mixer and its output (two levels).
+    sf: u16,
+    df: i32,
     apm: u32,
 }
 
 const NONE: u32 = u32::MAX;
-
-/// The orders that gave inputs (their map cell is set).
-fn mask_of(cells: &[u32; SLOTS]) -> u16 {
-    cells
-        .iter()
-        .enumerate()
-        .filter(|c| *c.1 != NONE)
-        .fold(0, |m, (o, _)| m | 1 << o)
-}
 
 /// The learned state of the mixer: adaptive maps, weights, final maps (saved in the arena
 /// `mixer`), and the dictionary trie (derived, not saved).
@@ -529,23 +610,37 @@ fn mask_of(cells: &[u32; SLOTS]) -> u16 {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Mixer {
+    levels: Levels,
     digits: Map,
     flag: Map,
     w1: Weights,
     w2: Weights,
     wf: Weights,
+    /// Two levels: the mixers of the top word slot and of the selector (digits), the final
+    /// mixer of the digits, the second mixer of the flag and the final mixer of the flag.
+    w3: Weights,
+    w4: Weights,
+    fin: Weights,
+    wf2: Weights,
+    fin_flag: Weights,
     apm: Apm,
     apm_flag: Apm,
     prev_novel: bool,
     trie: Option<Trie>,
     trace: Vec<Decision>,
+    /// A measure (0.9.12, not saved): a single context whose unit is its parent's first guess
+    /// is left out of the inputs, as if pruned.
+    pub(crate) skip_redundant: bool,
 }
 
 impl PartialEq for Mixer {
     /// The learned state (the trie is derived from the dictionary).
     fn eq(&self, o: &Mixer) -> bool {
-        (&self.digits, &self.flag, &self.w1, &self.w2, &self.wf)
-            == (&o.digits, &o.flag, &o.w1, &o.w2, &o.wf)
+        self.levels == o.levels
+            && (&self.digits, &self.flag, &self.w1, &self.w2, &self.wf)
+                == (&o.digits, &o.flag, &o.w1, &o.w2, &o.wf)
+            && (&self.w3, &self.w4, &self.fin, &self.wf2, &self.fin_flag)
+                == (&o.w3, &o.w4, &o.fin, &o.wf2, &o.fin_flag)
             && (&self.apm, &self.apm_flag, self.prev_novel) == (&o.apm, &o.apm_flag, o.prev_novel)
     }
 }
@@ -558,28 +653,59 @@ impl Default for Mixer {
     }
 }
 
+/// Weight sets of the mixers with two levels.
+const SETS3: usize = WTOPS * 8;
+const SETS4: usize = SELS * 8;
+const SETS_FINAL: usize = ORDERS * WTOPS;
+const SETS_FLAG2: usize = WTOPS * 2;
+const SETS_FINAL_FLAG: usize = 2;
+
 impl Mixer {
-    /// A new mixer: every map cell starts at the estimate of its count buckets.
+    /// A new mixer of one level: every map cell starts at the estimate of its count buckets.
     pub fn new() -> Mixer {
-        let mut digits = Map(vec![0; MAP_DIGITS]);
-        for cell in 0..MAP_DIGITS {
+        Mixer::with_levels(Levels::One)
+    }
+
+    /// A new mixer with these levels.
+    pub fn with_levels(levels: Levels) -> Mixer {
+        let rows = levels.slots();
+        let n = levels.inputs();
+        let from = n - 1;
+        let map_digits = rows * CLASSES * 2 * 256;
+        let map_flag = rows * 2 * 256;
+        let mut digits = Map(vec![0; map_digits]);
+        for cell in 0..map_digits {
             let (a, b) = (BUCKET_COUNT[cell / 16 % 16], BUCKET_COUNT[cell % 16]);
             digits.set(cell, ((2 * b + 1) << 12) / (2 * (a + b) + 2));
         }
-        let mut flag = Map(vec![0; MAP_FLAG]);
-        (0..MAP_FLAG).for_each(|cell| flag.set(cell, 400));
+        let mut flag = Map(vec![0; map_flag]);
+        (0..map_flag).for_each(|cell| flag.set(cell, 400));
+        let two = levels == Levels::Two;
+        let sized = |sets: usize, lr: i32| Weights::sized(if two { sets } else { 0 }, n, from, lr);
         Mixer {
+            levels,
             digits,
             flag,
-            w1: Weights::new(SETS1, LR),
-            w2: Weights::new(SETS2, LR),
-            wf: Weights::new(SETS_FLAG, LR_FLAG),
+            w1: Weights::sized(SETS1, n, from, LR),
+            w2: Weights::sized(SETS2, n, from, LR),
+            wf: Weights::sized(SETS_FLAG, n, from, LR_FLAG),
+            w3: sized(SETS3, LR),
+            w4: sized(SETS4, LR),
+            wf2: sized(SETS_FLAG2, LR_FLAG),
+            fin: Weights::joining(if two { SETS_FINAL } else { 0 }, FIRST, LR_FINAL),
+            fin_flag: Weights::joining(if two { SETS_FINAL_FLAG } else { 0 }, 2, LR_FINAL),
             apm: Apm::new(SETS1),
             apm_flag: Apm::new(SETS_FLAG),
             prev_novel: false,
             trie: None,
             trace: Vec::new(),
+            skip_redundant: false,
         }
+    }
+
+    /// The levels of this mixer.
+    pub fn levels(&self) -> Levels {
+        self.levels
     }
 
     /// The dictionary trie, if it is kept now.
@@ -634,39 +760,83 @@ impl Mixer {
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
     ) -> Option<u32> {
-        let mut branch: [Option<Branch>; SLOTS] = [None; SLOTS];
+        let rows = self.levels.slots();
+        let mut branch: [Option<Branch>; SLOTS_MAX] = [None; SLOTS_MAX];
+        let mut keys = [None; SLOTS_MAX];
+        let mut sel = SELS - 1;
         for &(order, key) in chain {
+            if order == SELECTOR {
+                sel = (key as usize).min(SELS - 1);
+            }
+            if order < 0 || order as usize >= rows {
+                continue;
+            }
             if order >= 1 {
                 branch[order as usize] = table.branch(key);
             }
+            keys[order as usize] = Some(key);
+        }
+        if self.skip_redundant {
+            for o in (1..ORDERS).rev() {
+                let single = branch[o].is_some_and(|b| b.summary().1 == 1);
+                if let (true, Some(k), Some(p)) = (single, keys[o], keys[o - 1]) {
+                    if table.best(k).is_some() && table.best(k) == table.best(p) {
+                        branch[o] = None;
+                    }
+                }
+            }
+        }
+        if self.levels == Levels::Two && branch[ORDERS - 1].is_some() {
+            // One input slot for orders 7 and 8: the longer one present.
+            branch[ORDERS - 2] = None;
         }
         let root = trie.nodes[0];
         if root.distinct == 0 || self.flag_bit(&branch, root, known.is_none(), io, trace) == 1 {
             return None;
         }
-        Some(self.digits(trie, table, &mut branch, known.map_or(0, tag), io, trace))
+        Some(self.digits(
+            trie,
+            table,
+            &mut branch,
+            known.map_or(0, tag),
+            sel,
+            io,
+            trace,
+        ))
+    }
+
+    /// The top word slot present (0: none, 1 … 8).
+    fn wtop(branch: &[Option<Branch>; SLOTS_MAX]) -> usize {
+        (ORDERS..SLOTS_MAX)
+            .rev()
+            .find(|&o| branch[o].is_some())
+            .map_or(0, |o| o - ORDERS + 1)
     }
 
     /// The flag: a new unit (1) or a known one (0).
     fn flag_bit(
         &self,
-        branch: &[Option<Branch>; SLOTS],
+        branch: &[Option<Branch>; SLOTS_MAX],
         root: Node,
         novel: bool,
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
     ) -> u8 {
-        let mut x = [0i16; INPUTS];
-        let mut cells = [NONE; SLOTS];
+        let lv = self.levels;
+        let mut x = [0i16; INPUTS_MAX];
+        let mut cells = [NONE; SLOTS_MAX];
+        let mut mask = 0u16;
         let pn = usize::from(self.prev_novel);
         let mut top = 0;
-        for (o, b) in branch.iter().enumerate() {
+        for (o, b) in branch.iter().enumerate().take(lv.slots()) {
             let Some(b) = b else { continue };
             let (t, d) = b.summary();
             let cell = (o * 2 + pn) * 256 + bucket(d) * 16 + bucket(t);
+            let i = lv.input(o);
             cells[o] = cell as u32;
-            x[2 * o] = st(self.flag.p(cell));
-            x[2 * o + 1] = st((((d + 1) << 12) / (t + d + 2)) as i32);
+            mask |= 1 << i;
+            x[2 * i] = st(self.flag.p(cell));
+            x[2 * i + 1] = st((((d + 1) << 12) / (t + d + 2)) as i32);
             if o < ORDERS {
                 top = o;
             }
@@ -674,14 +844,23 @@ impl Mixer {
         let (v, t) = (u64::from(root.distinct), root.count);
         let cell = pn * 256 + bucket(v >> 6);
         cells[0] = cell as u32;
+        mask |= 1;
         x[0] = st(self.flag.p(cell));
         x[1] = st(((v << 12) / (t + v)) as i32);
-        x[INPUTS - 1] = 256;
+        x[lv.inputs() - 1] = 256;
         let set = top * 2 + pn;
-        let mask = mask_of(&cells);
         let d1 = self.wf.dot(set, &x, mask);
-        let (a, apm) = self.apm_flag.p(d1, set);
-        let p = ((sq(d1) + 3 * a) / 4).clamp(1, 4095);
+        let mut s = [set as u16, 0, 0, 0];
+        let mut d = [d1, 0, 0, 0];
+        let (mut sf, mut df) = (0, d1);
+        if lv == Levels::Two {
+            s[1] = (Mixer::wtop(branch) * 2 + pn) as u16;
+            d[1] = self.wf2.dot(usize::from(s[1]), &x, mask);
+            sf = pn as u16;
+            df = self.fin_flag.dot(pn, &joined(&d, 2), 0);
+        }
+        let (a, apm) = self.apm_flag.p(df, set);
+        let p = ((sq(df) + 3 * a) / 4).clamp(1, 4095);
         let y = io.bit(p, u8::from(novel));
         trace.push(Decision {
             flag: true,
@@ -689,22 +868,24 @@ impl Mixer {
             x,
             mask,
             cells,
-            s1: set as u16,
-            s2: 0,
-            d1,
-            d2: 0,
+            s,
+            d,
+            sf,
+            df,
             apm: apm as u32,
         });
         y
     }
 
     /// The bits of a known unit, until they identify one; returns it.
+    #[allow(clippy::too_many_arguments)]
     fn digits(
         &self,
         trie: &Trie,
         table: &Table,
-        branch: &mut [Option<Branch>; SLOTS],
+        branch: &mut [Option<Branch>; SLOTS_MAX],
         g: u64,
+        sel: usize,
         io: &mut Io<'_, '_>,
         trace: &mut Vec<Decision>,
     ) -> u32 {
@@ -724,7 +905,7 @@ impl Mixer {
             let y = if e0 || e1 {
                 u8::from(e0)
             } else {
-                let mut counts = [(0u64, 0u64, false); SLOTS];
+                let mut counts = [(0u64, 0u64, false); SLOTS_MAX];
                 counts[0] = (c0.count, c1.count, false);
                 let mut top = 0;
                 for (o, slot) in branch.iter_mut().enumerate().skip(1) {
@@ -739,7 +920,7 @@ impl Mixer {
                         top = o;
                     }
                 }
-                let p = self.decision(&counts, branch, top, k, j, prefix, trace);
+                let p = self.decision(&counts, branch, top, k, sel, j, prefix, trace);
                 k += 1;
                 let y = io.bit(p, ((g >> j) & 1) as u8);
                 if let Some(last) = trace.last_mut() {
@@ -766,48 +947,67 @@ impl Mixer {
     #[allow(clippy::too_many_arguments)]
     fn decision(
         &self,
-        counts: &[(u64, u64, bool); SLOTS],
-        branch: &[Option<Branch>; SLOTS],
+        counts: &[(u64, u64, bool); SLOTS_MAX],
+        branch: &[Option<Branch>; SLOTS_MAX],
         top: usize,
         k: usize,
+        sel: usize,
         j: usize,
         prefix: u64,
         trace: &mut Vec<Decision>,
     ) -> i32 {
-        let mut x = [0i16; INPUTS];
-        let mut cells = [NONE; SLOTS];
+        let lv = self.levels;
+        let mut x = [0i16; INPUTS_MAX];
+        let mut cells = [NONE; SLOTS_MAX];
+        let mut mask = 0u16;
         let kc = k.min(CLASSES - 1);
-        for o in 0..SLOTS {
+        for o in 0..lv.slots() {
             if o > 0 && branch[o].is_none() {
                 continue;
             }
             let (n0, n1, single) = counts[o];
             let cell =
                 ((o * CLASSES + kc) * 2 + usize::from(single)) * 256 + bucket(n0) * 16 + bucket(n1);
+            let i = lv.input(o);
             cells[o] = cell as u32;
-            x[2 * o] = st(self.digits.p(cell));
-            x[2 * o + 1] = direct(n0, n1);
+            mask |= 1 << i;
+            x[2 * i] = st(self.digits.p(cell));
+            x[2 * i + 1] = direct(n0, n1);
         }
-        self.planes(&mut x, j, prefix);
-        x[INPUTS - 1] = 256;
+        if lv == Levels::One {
+            self.planes(&mut x, j, prefix);
+        }
+        x[lv.inputs() - 1] = 256;
         let s1 = top * 8 + k.min(7);
         let s2 = top * 16 + bucket(counts[top].0 + counts[top].1);
-        let mask = mask_of(&cells);
         let d1 = self.w1.dot(s1, &x, mask);
         let d2 = self.w2.dot(s2, &x, mask);
-        let d = (d1 + d2) / 2;
-        let (a, apm) = self.apm.p(d, s1);
-        let p = ((sq(d) + 3 * a) / 4).clamp(1, 4095);
+        let mut s = [s1 as u16, s2 as u16, 0, 0];
+        let mut d = [d1, d2, 0, 0];
+        let (sf, df) = match lv {
+            Levels::One => (0, (d1 + d2) / 2),
+            Levels::Two => {
+                let wtop = Mixer::wtop(branch);
+                s[2] = (wtop * 8 + k.min(7)) as u16;
+                s[3] = (sel * 8 + k.min(7)) as u16;
+                d[2] = self.w3.dot(usize::from(s[2]), &x, mask);
+                d[3] = self.w4.dot(usize::from(s[3]), &x, mask);
+                let sf = top * WTOPS + wtop;
+                (sf as u16, self.fin.dot(sf, &joined(&d, FIRST), 0))
+            }
+        };
+        let (a, apm) = self.apm.p(df, s1);
+        let p = ((sq(df) + 3 * a) / 4).clamp(1, 4095);
         trace.push(Decision {
             flag: false,
             y: 0,
             x,
             mask,
             cells,
-            s1: s1 as u16,
-            s2: s2 as u16,
-            d1,
-            d2,
+            s,
+            d,
+            sf,
+            df,
             apm: apm as u32,
         });
         p
@@ -815,23 +1015,42 @@ impl Mixer {
 
     /// The hook of the planes above the units (grammar rule 7): each fills its slot of
     /// `x[2 * SLOTS ..]` with its stretched probability that bit `j` of the unit's tag is 1,
-    /// given the bits `prefix` read so far. No plane yet.
-    fn planes(&self, x: &mut [i16; INPUTS], j: usize, prefix: u64) {
+    /// given the bits `prefix` read so far. No plane yet (with two levels the plane of words
+    /// takes part in every decision instead).
+    fn planes(&self, x: &mut [i16; INPUTS_MAX], j: usize, prefix: u64) {
         let _ = (x, j, prefix);
     }
 
-    /// Learns from the decisions of one unit (`novel`: it was new).
+    /// Learns from the decisions of one unit (`novel`: it was new). Every mixer learns from its
+    /// own error, in a fixed order: the first level, then the final mixer, then the maps.
     pub(crate) fn learn(&mut self, trace: &[Decision], novel: bool) {
+        let two = self.levels == Levels::Two;
         for d in trace {
+            let y12 = i32::from(d.y) << 12;
+            let err = |s: i32| y12 - sq(s);
             let (map, apm) = if d.flag {
-                let err = (i32::from(d.y) << 12) - sq(d.d1);
-                self.wf.update(usize::from(d.s1), &d.x, d.mask, err);
+                self.wf
+                    .update(usize::from(d.s[0]), &d.x, d.mask, err(d.d[0]));
+                if two {
+                    self.wf2
+                        .update(usize::from(d.s[1]), &d.x, d.mask, err(d.d[1]));
+                    let jx = joined(&d.d, 2);
+                    self.fin_flag.update(usize::from(d.sf), &jx, 0, err(d.df));
+                }
                 (&mut self.flag, &mut self.apm_flag)
             } else {
-                let e1 = (i32::from(d.y) << 12) - sq(d.d1);
-                let e2 = (i32::from(d.y) << 12) - sq(d.d2);
-                self.w1.update(usize::from(d.s1), &d.x, d.mask, e1);
-                self.w2.update(usize::from(d.s2), &d.x, d.mask, e2);
+                self.w1
+                    .update(usize::from(d.s[0]), &d.x, d.mask, err(d.d[0]));
+                self.w2
+                    .update(usize::from(d.s[1]), &d.x, d.mask, err(d.d[1]));
+                if two {
+                    self.w3
+                        .update(usize::from(d.s[2]), &d.x, d.mask, err(d.d[2]));
+                    self.w4
+                        .update(usize::from(d.s[3]), &d.x, d.mask, err(d.d[3]));
+                    let jx = joined(&d.d, FIRST);
+                    self.fin.update(usize::from(d.sf), &jx, 0, err(d.df));
+                }
                 (&mut self.digits, &mut self.apm)
             };
             apm.update(d.apm as usize, d.y);
@@ -842,19 +1061,39 @@ impl Mixer {
         self.prev_novel = novel;
     }
 
+    /// Every weight of the mixer, in the order of the arena.
+    fn weights(&self) -> [&Weights; 8] {
+        [
+            &self.w1,
+            &self.w2,
+            &self.wf,
+            &self.w3,
+            &self.w4,
+            &self.fin,
+            &self.wf2,
+            &self.fin_flag,
+        ]
+    }
+
     /// Writes the arena `mixer`: version, inputs, the last flag (u32 each), the maps of the
-    /// digits and of the flag (u32), the weights of the three mixers (i32), the final maps
-    /// (u16); little-endian.
+    /// digits and of the flag (u32), the weights of the mixers (i32: one level the three of
+    /// 0.9.8, two levels also the second level), the final maps (u16); little-endian.
     pub fn write(&self, w: &mut dyn Write) -> io::Result<()> {
-        for n in [VERSION, INPUTS as u32, u32::from(self.prev_novel)] {
+        let v = match self.levels {
+            Levels::One => VERSION,
+            Levels::Two => VERSION2,
+        };
+        for n in [v, self.levels.inputs() as u32, u32::from(self.prev_novel)] {
             w.write_all(&n.to_le_bytes())?;
         }
-        let mut buf = Vec::with_capacity(4 * (MAP_DIGITS + MAP_FLAG));
+        let mut buf = Vec::with_capacity(Mixer::bytes(self.levels) as usize);
         for &c in self.digits.0.iter().chain(&self.flag.0) {
             buf.extend_from_slice(&c.to_le_bytes());
         }
-        for &x in self.w1.w.iter().chain(&self.w2.w).chain(&self.wf.w) {
-            buf.extend_from_slice(&x.to_le_bytes());
+        for ws in self.weights() {
+            for &x in &ws.w {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
         }
         for &x in self.apm.0.iter().chain(&self.apm_flag.0) {
             buf.extend_from_slice(&x.to_le_bytes());
@@ -862,35 +1101,61 @@ impl Mixer {
         w.write_all(&buf)
     }
 
-    /// Bytes of the arena `mixer`.
-    pub const BYTES: u64 = 12
-        + 4 * (MAP_DIGITS + MAP_FLAG) as u64
-        + 4 * ((SETS1 + SETS2 + SETS_FLAG) * INPUTS) as u64
-        + 2 * ((SETS1 + SETS_FLAG) * 33) as u64;
+    /// Bytes of the arena `mixer` of one level.
+    pub const BYTES: u64 = Mixer::bytes(Levels::One);
 
-    /// Reads the arena `mixer` (None: not a mixer of this version and these inputs).
+    /// Bytes of the arena `mixer` with these levels.
+    pub const fn bytes(levels: Levels) -> u64 {
+        let rows = levels.slots();
+        let n = levels.inputs();
+        let mut weights = (SETS1 + SETS2 + SETS_FLAG) * n;
+        if let Levels::Two = levels {
+            weights +=
+                (SETS3 + SETS4 + SETS_FLAG2) * n + SETS_FINAL * (FIRST + 1) + SETS_FINAL_FLAG * 3;
+        }
+        12 + 4 * (rows * CLASSES * 2 * 256 + rows * 2 * 256) as u64
+            + 4 * weights as u64
+            + 2 * ((SETS1 + SETS_FLAG) * 33) as u64
+    }
+
+    /// Reads the arena `mixer` (None: not a mixer of a known version and its inputs).
     pub fn read(r: &mut dyn Read) -> Option<Mixer> {
-        let mut b = vec![0u8; Mixer::BYTES as usize];
+        let mut head = [0u8; 12];
+        r.read_exact(&mut head).ok()?;
+        let word = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+        let (v, inputs, pn) = (word(0), word(4), word(8));
+        let levels = match v {
+            VERSION => Levels::One,
+            VERSION2 => Levels::Two,
+            _ => return None,
+        };
+        if inputs != levels.inputs() as u32 || pn > 1 {
+            return None;
+        }
+        let mut b = vec![0u8; Mixer::bytes(levels) as usize - 12];
         r.read_exact(&mut b).ok()?;
         let mut words = b.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]);
         let mut next = || words.next();
-        let (v, inputs, pn) = (
-            u32::from_le_bytes(next()?),
-            u32::from_le_bytes(next()?),
-            u32::from_le_bytes(next()?),
-        );
-        if v != VERSION || inputs != INPUTS as u32 || pn > 1 {
-            return None;
-        }
-        let mut m = Mixer::new();
+        let mut m = Mixer::with_levels(levels);
         m.prev_novel = pn == 1;
         for c in m.digits.0.iter_mut().chain(&mut m.flag.0) {
             *c = u32::from_le_bytes(next()?);
         }
-        for x in m.w1.w.iter_mut().chain(&mut m.w2.w).chain(&mut m.wf.w) {
-            *x = i32::from_le_bytes(next()?);
+        for ws in [
+            &mut m.w1,
+            &mut m.w2,
+            &mut m.wf,
+            &mut m.w3,
+            &mut m.w4,
+            &mut m.fin,
+            &mut m.wf2,
+            &mut m.fin_flag,
+        ] {
+            for x in &mut ws.w {
+                *x = i32::from_le_bytes(next()?);
+            }
         }
-        let tail = &b[(Mixer::BYTES as usize) - 2 * (SETS1 + SETS_FLAG) * 33..];
+        let tail = &b[b.len() - 2 * (SETS1 + SETS_FLAG) * 33..];
         for (x, c) in m
             .apm
             .0
@@ -902,6 +1167,16 @@ impl Mixer {
         }
         Some(m)
     }
+}
+
+/// The outputs of the first level as the inputs of the final mixer: `k` stretches and a bias.
+fn joined(d: &[i32; FIRST], k: usize) -> [i16; INPUTS_MAX] {
+    let mut x = [0i16; INPUTS_MAX];
+    for i in 0..k {
+        x[i] = d[i] as i16;
+    }
+    x[k] = 256;
+    x
 }
 
 #[cfg(test)]

@@ -6,6 +6,11 @@
 //!   bucket is full the weakest record gives way, with every record below it, and the context
 //!   above forgets it (0.9.8: totals and distinct units stay exact, no orphan is left).
 //! - **Small contexts** are one record: up to 8 links (unit id, score).
+//! - **Single contexts are packed** (0.9.12): a context with one link takes one of the 8
+//!   places of a *pack*, a record shared by 8 such contexts of its bucket (unit id, score, and a
+//!   15-bit fingerprint of the key instead of the key: 7 bits in the key column, 8 in the
+//!   record). At its second unit the context gets a record of its own; a sleep packs a context
+//!   left with one link again. Most contexts have one link: they took 56 bytes, now 7.
 //! - **Large contexts branch 1:8** (decision 1 of 0.9): a full record becomes a *node* with 8
 //!   children, chosen by one octal digit of the unit (digit `L` of a mix of its id at depth
 //!   `L`); each node keeps the total count of each child, the head also the number of distinct
@@ -56,6 +61,38 @@ const HEAD: u64 = 1 << 17;
 const OWN: u64 = (1 << 18) - 1;
 const UP_DIGIT: u32 = 18;
 const UP_INDEX: u32 = 24;
+/// The key column of a pack: bit 0 clear (every key has it set), bit 1 set, and from bit 8 the
+/// high fingerprints of its 8 places, 7 bits each (0: the place is free).
+const PACK: u64 = 2;
+
+fn is_pack(k: u64) -> bool {
+    k & 1 == 0 && k != 0
+}
+/// The fingerprint of a key in a pack: 7 bits in the key column (never 0), 8 in the record.
+/// Taken from a mix of the key (the bucket already spends the key's own bits), with the
+/// place of the context in any pack of its bucket (fixed: one place to compare per pack).
+fn fingerprint(key: u64) -> (u64, u64, usize) {
+    let h = mix64(key ^ 0x6a09_e667_f3bc_c909);
+    (1 + h % 127, (h >> 8) & 0xff, ((h >> 16) & 7) as usize)
+}
+fn pack_hi(w: u64, e: usize) -> u64 {
+    (w >> (8 + 7 * e)) & 0x7f
+}
+fn set_pack_hi(w: &mut u64, e: usize, v: u64) {
+    let shift = 8 + 7 * e;
+    *w = (*w & !(0x7f << shift)) | (v << shift);
+}
+fn pack_lo(r: &Rec, e: usize) -> u64 {
+    (r[5] >> (8 * e)) & 0xff
+}
+fn set_pack_lo(r: &mut Rec, e: usize, v: u64) {
+    let shift = 8 * e;
+    r[5] = (r[5] & !(0xff << shift)) | (v << shift);
+}
+/// The places of a pack in use.
+fn pack_places(w: u64) -> impl Iterator<Item = usize> {
+    (0..WAYS).filter(move |&e| pack_hi(w, e) != 0)
+}
 
 /// The count a score gives to the vote (a link to be deleted still counts 1).
 pub fn count(s: Score) -> u64 {
@@ -325,7 +362,7 @@ impl Part {
         let i = (b..b + WAYS).find(|&i| self.keys[i] == 0).or_else(|| {
             (b..b + WAYS)
                 .filter(|i| !pinned.contains(i))
-                .min_by_key(|&i| (strength(&self.recs[i]), i))
+                .min_by_key(|&i| (self.strength_at(i), i))
         })?;
         if self.keys[i] != 0 {
             self.give_way(i);
@@ -343,6 +380,13 @@ impl Part {
     /// counting them, "ghost" totals, until a sleep). The parent link is trusted only if the
     /// parent is a node whose child at that digit is this very key.
     fn give_way(&mut self, i: usize) {
+        if is_pack(self.keys[i]) {
+            self.links -= pack_places(self.keys[i]).count() as u64;
+            self.evicted += 1;
+            self.keys[i] = 0;
+            self.recs[i] = [0; 6];
+            return;
+        }
         let (key, up) = (self.keys[i], parent_of(&self.recs[i]));
         let (t, d) = self.drop_tree(i);
         self.forget(up, key, t, d);
@@ -395,6 +439,141 @@ impl Part {
         (t, d)
     }
 
+    /// How much record `i` is worth keeping: a leaf its strongest score, a node its total (at
+    /// most 254), a pack its strongest context (as a leaf: the same measure).
+    fn strength_at(&self, i: usize) -> u64 {
+        let w = self.keys[i];
+        if !is_pack(w) {
+            return strength(&self.recs[i]);
+        }
+        let r = &self.recs[i];
+        pack_places(w)
+            .map(|e| u64::from(score_at(r, e).get()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The place (pack, place) of a single context.
+    fn single(&self, key: u64) -> Option<(usize, usize)> {
+        let b = self.base(key);
+        let (hi, lo, e) = fingerprint(key);
+        (b..b + WAYS)
+            .find(|&i| {
+                is_pack(self.keys[i])
+                    && pack_hi(self.keys[i], e) == hi
+                    && pack_lo(&self.recs[i], e) == lo
+            })
+            .map(|i| (i, e))
+    }
+
+    /// The unit and score of the single context at (pack, place).
+    fn single_link(&self, (i, e): (usize, usize)) -> (u32, Score) {
+        (id_at(&self.recs[i], e), score_at(&self.recs[i], e))
+    }
+
+    /// Frees a place of a pack; an empty pack frees its record.
+    fn clear_single(&mut self, i: usize, e: usize) {
+        set_pack_hi(&mut self.keys[i], e, 0);
+        let r = &mut self.recs[i];
+        set_id(r, e, 0);
+        set_score(r, e, Score::VOID);
+        set_pack_lo(r, e, 0);
+        if pack_places(self.keys[i]).next().is_none() {
+            self.keys[i] = 0;
+            self.recs[i] = [0; 6];
+        }
+    }
+
+    /// A new single context in its bucket, at its place (see [`fingerprint`]): the place free
+    /// in a pack, else a free record made a pack, else the weakest single at that place gives
+    /// way if no record is weaker, else the weakest record gives way to a new pack. False only
+    /// if no record can be taken.
+    fn put_single(&mut self, key: u64, id: u32, s: Score) -> bool {
+        let b = self.base(key);
+        let (hi, lo, e) = fingerprint(key);
+        let free = (b..b + WAYS).find(|&i| is_pack(self.keys[i]) && pack_hi(self.keys[i], e) == 0);
+        let i = match free {
+            Some(i) => i,
+            None if (b..b + WAYS).any(|i| self.keys[i] == 0) => {
+                let i = (b..b + WAYS).find(|&i| self.keys[i] == 0).unwrap_or(b);
+                self.keys[i] = PACK;
+                self.recs[i] = [0; 6];
+                i
+            }
+            None => {
+                let weakest = (b..b + WAYS)
+                    .filter(|&i| is_pack(self.keys[i]))
+                    .min_by_key(|&i| (score_at(&self.recs[i], e), i));
+                let record = (b..b + WAYS)
+                    .filter(|&i| !is_pack(self.keys[i]))
+                    .map(|i| self.strength_at(i))
+                    .min();
+                let gives_way = |i: usize| u64::from(score_at(&self.recs[i], e).get());
+                match weakest {
+                    Some(i) if record.is_none_or(|r| gives_way(i) <= r) => {
+                        self.clear_single(i, e);
+                        self.links -= 1;
+                        self.evicted += 1;
+                        if self.keys[i] == 0 {
+                            self.keys[i] = PACK;
+                        }
+                        i
+                    }
+                    _ => {
+                        let Some(i) = self.take(PACK, &[], None) else {
+                            return false;
+                        };
+                        i
+                    }
+                }
+            }
+        };
+        set_pack_hi(&mut self.keys[i], e, hi);
+        let r = &mut self.recs[i];
+        set_pack_lo(r, e, lo);
+        set_id(r, e, id);
+        set_score(r, e, s);
+        self.links += 1;
+        true
+    }
+
+    /// One observation of a single context: the same unit is rewarded; a second unit gives
+    /// the context a record of its own (two links, one error: its strongest unit did not come).
+    fn observe_single(
+        &mut self,
+        key: u64,
+        (i, e): (usize, usize),
+        id: u32,
+        scar: ScarCheck<'_>,
+    ) -> bool {
+        let (old, mut s) = self.single_link((i, e));
+        if old == id {
+            if s >= Score::MAX_LEARNED {
+                s = Score::new(1 + (s.get() - 1) / 2);
+            }
+            s.reward();
+            set_score(&mut self.recs[i], e, s);
+            return false;
+        }
+        if self.scarred(key, id, scar) {
+            return false;
+        }
+        let Some(h) = self.take(key, &[i], None) else {
+            return false;
+        };
+        self.clear_single(i, e);
+        let r = &mut self.recs[h];
+        r[5] |= HEAD;
+        set_len(r, 2);
+        set_id(r, 0, old);
+        set_score(r, 0, s);
+        set_id(r, 1, id);
+        set_score(r, 1, Score::INITIAL);
+        set_errors(r, 1);
+        self.links += 1;
+        true
+    }
+
     /// The strongest unit of a context and its count.
     fn best_of(&self, head: usize) -> Option<(u32, u64)> {
         let r = &self.recs[head];
@@ -425,19 +604,13 @@ impl Part {
     /// One observation: `id` followed the context `key`. Returns whether a link was added.
     fn observe(&mut self, key: u64, id: u32, init: Score, scar: ScarCheck<'_>) -> bool {
         let Some(head) = self.slot(key) else {
+            if let Some(at) = self.single(key) {
+                return self.observe_single(key, at, id, scar);
+            }
             if self.scarred(key, id, scar) || !self.admit(key) {
                 return false;
             }
-            let Some(i) = self.take(key, &[], None) else {
-                return false;
-            };
-            let r = &mut self.recs[i];
-            r[5] |= HEAD;
-            set_len(r, 1);
-            set_id(r, 0, id);
-            set_score(r, 0, init);
-            self.links += 1;
-            return true;
+            return self.put_single(key, id, init);
         };
         let best = self.best_of(head);
         if best.is_some_and(|(b, _)| b != id) {
@@ -691,7 +864,15 @@ impl Part {
     fn view(&self, key: u64, ex: &Excluded, v: &mut View) -> Option<(u64, u64)> {
         v.links.clear();
         v.present.clear();
-        let head = self.slot(key)?;
+        let Some(head) = self.slot(key) else {
+            let (id, s) = self.single_link(self.single(key)?);
+            v.head = 0;
+            v.units = 1;
+            v.visit = true;
+            v.links.push((id, count(s)));
+            let free = !ex.contains(id);
+            return Some((if free { count(s) } else { 0 }, u64::from(free)));
+        };
         let r = &self.recs[head];
         v.head = head;
         v.units = if is_node(r) {
@@ -883,7 +1064,13 @@ impl Part {
 
     /// Every unit of a context with its count (all leaves; for prediction).
     fn all_links(&self, key: u64, out: &mut Vec<(u32, u64)>) {
-        let Some(i) = self.slot(key) else { return };
+        let Some(i) = self.slot(key) else {
+            if let Some(at) = self.single(key) {
+                let (id, s) = self.single_link(at);
+                out.push((id, count(s)));
+            }
+            return;
+        };
         let r = &self.recs[i];
         if is_node(r) {
             for d in 0..8 {
@@ -976,6 +1163,22 @@ impl Part {
         (t, m as u64, best)
     }
 
+    /// Sleep of a pack: its single contexts of score `threshold` or less are deleted (no scar:
+    /// a pack keeps no key; the context comes back at its second sighting, the doorkeeper's
+    /// rule for a new context).
+    fn sleep_pack(&mut self, i: usize, threshold: u8, out: &mut crate::mind::Sleep) {
+        for e in pack_places(self.keys[i]).collect::<Vec<_>>() {
+            let s = score_at(&self.recs[i], e);
+            if s.get() <= threshold && !s.is_foundational() {
+                out.deleted += 1;
+                out.packed_deleted += 1;
+                out.contexts_removed += 1;
+                self.links -= 1;
+                self.clear_single(i, e);
+            }
+        }
+    }
+
     fn clear_tree(&mut self, i: usize, out: &mut crate::mind::Sleep) {
         let r = self.recs[i];
         if is_node(&r) {
@@ -1007,11 +1210,13 @@ impl Part {
         if used * 1000 <= n * FILL_HIGH {
             return 0;
         }
+        // A pack is freed as a leaf: when its strongest context goes.
         let need = used - n * FILL_LOW / 1000;
         let mut leaves = [0u64; 256];
-        for (r, &k) in self.recs.iter().zip(&self.keys) {
-            if k != 0 && !is_node(r) {
-                leaves[strength(r) as usize] += 1;
+        for i in 0..self.recs.len() {
+            let k = self.keys[i];
+            if is_pack(k) || (k != 0 && !is_node(&self.recs[i])) {
+                leaves[self.strength_at(i) as usize] += 1;
             }
         }
         let mut freed = leaves[0];
@@ -1050,6 +1255,10 @@ impl Part {
     ) {
         let mut touched = vec![0u64; self.recs.len().div_ceil(64)];
         for i in 0..self.recs.len() {
+            if is_pack(self.keys[i]) {
+                self.sleep_pack(i, threshold, out);
+                continue;
+            }
             let r = self.recs[i];
             if self.keys[i] == 0 || !is_head(&r) {
                 continue;
@@ -1071,6 +1280,13 @@ impl Part {
             self.sleep_tree(i, self.keys[i], threshold, &mut touched, mark, out);
             if self.keys[i] == 0 {
                 out.contexts_removed += 1;
+            } else if !is_node(&self.recs[i]) && len(&self.recs[i]) == 1 {
+                // A context left with one link is packed again.
+                let (key, r) = (self.keys[i], self.recs[i]);
+                self.keys[i] = 0;
+                self.recs[i] = [0; 6];
+                self.links -= 1;
+                self.put_single(key, id_at(&r, 0), score_at(&r, 0));
             } else if !is_node(&self.recs[i]) || (0..8).any(|k| total_at(&self.recs[i], k) > 0) {
                 set_errors(&mut self.recs[i], 0);
             } else {
@@ -1083,6 +1299,7 @@ impl Part {
         // Records no head reaches any more (their head gave way) are cleared.
         for i in 0..self.recs.len() {
             if self.keys[i] != 0
+                && !is_pack(self.keys[i])
                 && !is_head(&self.recs[i])
                 && touched[i / 64] & (1 << (i % 64)) == 0
             {
@@ -1116,6 +1333,13 @@ pub struct Shape {
     pub nodes: u64,
     /// Leaves by their number of links, 0 … 8.
     pub leaf_len: [u64; WAYS + 1],
+    /// Heads that are leaves with one link: contexts that ever saw one unit (0.9.12, the
+    /// measure for a compact arena of single links).
+    pub single_heads: u64,
+    /// Packs: records shared by up to 8 single contexts (0.9.12).
+    pub packs: u64,
+    /// Single contexts in packs (counted in `heads`, not in `leaf_len`).
+    pub packed: u64,
 }
 
 /// The table: 8 partitions.
@@ -1158,13 +1382,16 @@ impl Table {
     /// Whether the context has a record.
     pub fn contains(&self, key: u64) -> bool {
         let (p, k) = self.part(key);
-        p.slot(k).is_some()
+        p.slot(k).is_some() || p.single(k).is_some()
     }
 
     /// The strongest unit of a context.
     pub fn best(&self, key: u64) -> Option<u32> {
         let (p, k) = self.part(key);
-        p.best_of(p.slot(k)?).map(|b| b.0)
+        match p.slot(k) {
+            Some(h) => p.best_of(h).map(|b| b.0),
+            None => p.single(k).map(|at| p.single_link(at).0),
+        }
     }
 
     /// Gathers the context `key` into `v` for one prediction; returns its total count and
@@ -1265,8 +1492,16 @@ impl Table {
             p.keys
                 .iter()
                 .zip(&p.recs)
-                .filter(|(k, r)| **k != 0 && !is_node(r))
-                .map(|(k, r)| (*k, (0..len(r)).map(|j| score_at(r, j)).collect()))
+                .filter(|(k, r)| **k != 0 && (is_pack(**k) || !is_node(r)))
+                .flat_map(|(&k, r)| -> Vec<(u64, Vec<Score>)> {
+                    if is_pack(k) {
+                        pack_places(k)
+                            .map(|e| (k ^ (e as u64) << 3, vec![score_at(r, e)]))
+                            .collect()
+                    } else {
+                        vec![(k, (0..len(r)).map(|j| score_at(r, j)).collect())]
+                    }
+                })
         })
     }
 
@@ -1281,11 +1516,19 @@ impl Table {
                     continue;
                 }
                 sh.used += 1;
+                if is_pack(*key) {
+                    let n = pack_places(*key).count() as u64;
+                    sh.packs += 1;
+                    sh.packed += n;
+                    sh.heads += n;
+                    continue;
+                }
                 sh.heads += u64::from(is_head(r));
                 if is_node(r) {
                     sh.nodes += 1;
                 } else {
                     sh.leaf_len[len(r).min(WAYS)] += 1;
+                    sh.single_heads += u64::from(is_head(r) && len(r) == 1);
                 }
             }
         }
@@ -1300,8 +1543,14 @@ impl Table {
                 p.keys
                     .iter()
                     .zip(&p.recs)
-                    .filter(|(k, r)| **k != 0 && is_head(r))
-                    .count() as u64
+                    .map(|(&k, r)| {
+                        if is_pack(k) {
+                            pack_places(k).count() as u64
+                        } else {
+                            u64::from(k != 0 && is_head(r))
+                        }
+                    })
+                    .sum::<u64>()
             })
             .sum()
     }
@@ -1363,6 +1612,22 @@ impl Table {
                 for x in &mut r {
                     *x = next()?;
                 }
+                if is_pack(key) {
+                    let live: Vec<usize> = pack_places(key).collect();
+                    let ok = key & 0xff == PACK
+                        && (0..WAYS).all(|e| {
+                            (pack_hi(key, e) != 0) == score_at(&r, e).is_alive()
+                                && (live.contains(&e) || (id_at(&r, e) == 0 && pack_lo(&r, e) == 0))
+                        })
+                        && live.iter().all(|&e| id_at(&r, e) < max_id);
+                    if !ok {
+                        return None;
+                    }
+                    p.links += live.len() as u64;
+                    p.keys[i] = key;
+                    p.recs[i] = r;
+                    continue;
+                }
                 if key == 0 || len(&r) > WAYS {
                     return None;
                 }
@@ -1408,12 +1673,19 @@ impl Table {
     /// The context `key` at the root of its walk (None: no context).
     pub fn branch(&self, key: u64) -> Option<Branch> {
         let (p, k) = self.part(key);
-        let head = p.slot(k)?;
-        let r = &p.recs[head];
         let mut b = Branch {
             part: part_of(k),
             ..Branch::default()
         };
+        let Some(head) = p.slot(k) else {
+            let (id, s) = p.single_link(p.single(k)?);
+            b.n = 1;
+            b.units[0] = (tag(id), count(s));
+            b.total = count(s);
+            b.distinct = 1;
+            return Some(b);
+        };
+        let r = &p.recs[head];
         if is_node(r) {
             b.node = true;
             b.rec = head;
@@ -1543,7 +1815,11 @@ mod tests {
         }
 
         pub fn totals(p: &Part, key: u64, excluded: &[u32]) -> Option<(u64, u64)> {
-            let head = p.slot(key)?;
+            let Some(head) = p.slot(key) else {
+                let (id, s) = p.single_link(p.single(key)?);
+                let free = excluded.binary_search(&id).is_err();
+                return Some((if free { count(s) } else { 0 }, u64::from(free)));
+            };
             let r = &p.recs[head];
             if !is_node(r) || (!excluded.is_empty() && visit(r, excluded)) {
                 let (mut t, mut d) = (0, 0);
@@ -1590,7 +1866,12 @@ mod tests {
                 Ok(id) => lid == id,
                 Err(x) => x < low + c,
             };
-            let mut i = p.slot(key)?;
+            let Some(mut i) = p.slot(key) else {
+                let (id, s) = p.single_link(p.single(key)?);
+                let c = count(s);
+                return (excluded.binary_search(&id).is_err() && hit(id, 0, c))
+                    .then_some((id, 0, c));
+            };
             if !is_node(&p.recs[i]) || (!excluded.is_empty() && visit(&p.recs[i], excluded)) {
                 let (mut low, mut out) = (0u64, None);
                 p.each_link(i, &mut |lid, c| {
@@ -1656,6 +1937,78 @@ mod tests {
         assert!(!t.contains(77));
         assert!(t.observe(77, 1, NO));
         assert!(t.contains(77));
+    }
+
+    #[test]
+    fn a_single_context_is_packed_then_gets_a_record_and_is_packed_again() {
+        let mut t = Table::with_bytes(1 << 20);
+        seen_twice(&mut t, 77, 1);
+        t.observe(77, 1, NO);
+        assert_eq!(
+            t.all_links(77),
+            vec![(1, count(Score::new(Score::INITIAL.get() + 1)))]
+        );
+        assert_eq!(t.shape().packed, 1);
+        // A second unit: a record of its own, the first link kept.
+        assert!(t.observe(77, 2, NO));
+        assert_eq!((t.shape().packed, t.link_count()), (0, 2));
+        assert_eq!(t.all_links(77)[0].0, 1);
+        // Control: a context never seen twice is nowhere.
+        assert!(!t.contains(78));
+        let mut bytes = Vec::new();
+        t.write(&mut bytes).unwrap();
+        let mut words = bytes
+            .chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()));
+        assert_eq!(Table::read(&mut || words.next(), 10), Some(t));
+    }
+
+    /// Phantoms (0.9.12): a context never seen found in a pack because its fingerprint (15
+    /// bits, one place per pack) matches. Expected per probe: the packs of its bucket / 32 512,
+    /// at most 8 / 32 512; 100 000 probes in a table of full packs: at most 24.6 on average, so
+    /// more than 60 fails (Poisson: under 10^-9). Control: with the 7 bits of the key column
+    /// alone, the same probes find hundreds.
+    #[test]
+    fn phantoms_of_packed_contexts_stay_rare() {
+        let mut t = Table::with_bytes(1 << 18);
+        let mut shadow = std::collections::HashSet::new();
+        for i in 0..40_000u64 {
+            let k = normal(mix64(i));
+            seen_twice(&mut t, k, (i % 50) as u32);
+            shadow.insert(k);
+        }
+        let sh = t.shape();
+        assert!(sh.packed * 2 > sh.heads, "{sh:?}");
+        let (mut phantoms, mut seven_bits) = (0u64, 0u64);
+        for i in 1_000_000..1_100_000u64 {
+            let k = normal(mix64(i));
+            assert!(!shadow.contains(&k));
+            phantoms += u64::from(t.contains(k));
+            let p = &t.parts[part_of(k)];
+            let (hi, _, e) = fingerprint(k);
+            let b = p.base(k);
+            seven_bits +=
+                u64::from((b..b + WAYS).any(|i| is_pack(p.keys[i]) && pack_hi(p.keys[i], e) == hi));
+        }
+        assert!(phantoms <= 60, "{phantoms}");
+        assert!(seven_bits > 60, "{seven_bits}");
+    }
+
+    #[test]
+    fn the_census_counts_heads_with_one_link() {
+        let mut t = Table::with_bytes(1 << 20);
+        for _ in 0..2 {
+            t.observe(77, 1, NO);
+            t.observe(99, 1, NO);
+        }
+        t.observe(99, 2, NO);
+        let sh = t.shape();
+        // 77 is packed, 99 has a record of its own with two links.
+        assert_eq!(
+            (sh.heads, sh.packs, sh.packed, sh.single_heads),
+            (2, 1, 1, 0)
+        );
+        assert_eq!(sh.leaf_len[1..3], [0, 1]);
     }
 
     #[test]
@@ -1774,7 +2127,7 @@ mod tests {
         assert!(s.threshold >= Score::INITIAL.get(), "{s:?}");
         assert!(s.used_after * 1000 <= per * FILL_LOW, "{s:?}");
         assert_eq!(s.unreliable, 0);
-        assert!(s.deleted > 0 && marked.len() as u64 == s.deleted);
+        assert!(s.deleted > 0 && marked.len() as u64 + s.packed_deleted == s.deleted);
         assert_eq!(t.link_count(), s.links_before - s.deleted);
         // What is left is above the threshold; the check is not empty: before the sleep some
         // links were at or below it (the control that must fail).

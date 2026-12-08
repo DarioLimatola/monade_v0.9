@@ -109,7 +109,10 @@ learned) and recorded, as any other dimension; the specification does not fix th
 ## Logos (in the kernel memory)
 
 `F = opcode[4:2] | mode[1:0]`. Opcodes as v1: 0 GEN · 1 LOAD · 2 BIND · 3 PERM · 4 BUNDLE ·
-5 MATCH · 6 AND · 7 CALL. The meaning of `mode` is defined per opcode (table still open).
+5 MATCH · 6 AND · 7 CALL. The meaning of `mode` is defined per opcode: the table of 0.9.13
+is in `crates/monade-core/src/logos.rs` (operands `D0` destination, `D1 D2 D3` registers or `D3`
+a position in the window of words, `D4` digits of a concept, `D5 … D7` zero; the only primitive
+of `CALL` is 0, return).
 Arguments wider than a mode go in `V`, an operand pool or following words, counted in the cost.
 Elsewhere `F` is polymorphic (by
 dimension and r): opcode | mode is the reading of Logos only.

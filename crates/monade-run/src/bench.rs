@@ -292,6 +292,91 @@ pub struct Settings {
     /// records, nodes and leaves by links; per order, the contexts along the training text that
     /// have a record and those whose first guess is their parent's. Training only.
     pub census: bool,
+    /// A measure (0.9.12): the mixer leaves out the single contexts whose unit is their
+    /// parent's first guess, as if pruned (trained, frozen and cold minds alike).
+    pub skip_redundant: bool,
+    /// The levels of the neural part of the mixer (0.9.13): the trained, frozen and cold minds
+    /// alike (a loaded mind keeps its own).
+    pub levels: monade_core::mixer::Levels,
+    /// Logos (0.9.13, with two levels): no programs; programs searched on the training text
+    /// (`Yes`); the control of the search (targets moved: nothing should pass); the control
+    /// of capacity (4 ordinary contexts written by the author in the same slots).
+    pub logos: Logos,
+    /// The training text read before the search of Logos (the last positions are its data).
+    pub logos_bytes: u64,
+}
+
+/// What fills the slots of Logos ([`Settings::logos`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Logos {
+    /// Empty slots.
+    #[default]
+    No,
+    /// Programs searched on the training text.
+    Yes,
+    /// The search with the targets moved (control: nothing should be accepted).
+    Control,
+    /// Four ordinary contexts of words written by the author (control of capacity).
+    Ordinary,
+}
+
+/// The positions kept for the search of Logos.
+pub const LOGOS_POSITIONS: usize = 16_384;
+/// The training text read before the search of Logos, by default.
+pub const LOGOS_BYTES: u64 = 2 << 20;
+
+/// The four ordinary contexts of the control of capacity: the last 5 words with the tail, the
+/// last 6 words, the concepts (3 digits) of the last 3 words with the tail, the words 1 and 3
+/// back with the tail.
+fn ordinary_logos() -> Vec<monade_core::mind::LogosSlot> {
+    use monade_core::logos::{verify, words_program};
+    [
+        words_program(&[0, 1, 2, 3, 4], 0, true, 101),
+        words_program(&[0, 1, 2, 3, 4, 5], 0, false, 102),
+        words_program(&[0, 1, 2], 3, true, 103),
+        words_program(&[0, 2], 0, true, 104),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, code)| {
+        verify(&code)
+            .ok()
+            .map(|program| monade_core::mind::LogosSlot {
+                slot: i as u8,
+                program,
+                gain_q16: 0,
+            })
+    })
+    .collect()
+}
+
+/// A program of Logos in words: the word positions it reads, digits, tail.
+fn describe_logos(p: &monade_core::logos::Verified) -> String {
+    use monade_core::vector::LogosOp;
+    let mut pos = Vec::new();
+    let (mut digits, mut tail) = (0, false);
+    for i in p.code() {
+        if i.op == LogosOp::Load as u8 {
+            match i.mode {
+                0 | 1 => {
+                    pos.push((i.d[3] + 1).to_string());
+                    digits = i.d[4];
+                }
+                2 => tail = true,
+                _ => {}
+            }
+        }
+    }
+    let what = if digits == 0 {
+        "words".to_string()
+    } else {
+        format!("concepts at {digits} digits")
+    };
+    format!(
+        "{what} {} back{}",
+        pos.join(","),
+        if tail { " + tail" } else { "" }
+    )
 }
 
 /// The table of the saved mind (`learn`, Specchio): 6 GB, fixed (16 GB of RAM leave room
@@ -552,9 +637,18 @@ fn census_report(mind: &Mind, learned: &[&Work]) -> std::io::Result<String> {
         .sum();
     let _ = writeln!(
         out,
-        "census      leaves by links 0…8: {:?} · slots used {}‰",
+        "census      leaves by links 0…8: {:?} · slots used {}‰ · heads with one link {} ({}‰ of the leaves)",
         sh.leaf_len,
-        pct(links, leaves * 8)
+        pct(links, leaves * 8),
+        sh.single_heads,
+        pct(sh.single_heads, leaves)
+    );
+    let _ = writeln!(
+        out,
+        "census      packs {} · single contexts packed {} ({}‰ of the contexts)",
+        sh.packs,
+        sh.packed,
+        pct(sh.packed, sh.heads)
     );
     let mut c = [OrderCensus::default(); MAX_ORDER];
     let mut seen: [monade_core::mix::FixedMap<u64, ()>; MAX_ORDER] = Default::default();
@@ -770,6 +864,21 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     };
     mind.set_near(s.near);
     mind.set_mixer(s.mixer);
+    if s.mind.is_none() {
+        mind.set_levels(s.levels);
+    }
+    if s.logos != Logos::No && mind.levels() != monade_core::mixer::Levels::Two {
+        return Err(std::io::Error::other("--logos needs --levels 2"));
+    }
+    match s.logos {
+        Logos::Ordinary => {
+            mind.set_logos(ordinary_logos())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        Logos::Yes | Logos::Control if s.mind.is_none() => mind.set_logos_keep(LOGOS_POSITIONS),
+        _ => {}
+    }
+    let mut logos_search: Option<(monade_core::logos::Search, u64, u128)> = None;
     set_words(&mut mind, s.words);
     let mut concepts = match s.concepts {
         Some(mode) if s.mixer => {
@@ -786,6 +895,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         _ => None,
     };
     let mut reorganized = (0u64, 0u64);
+    mind.set_skip_redundant(s.skip_redundant);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
     let mut since_sleep = 0u64;
@@ -830,6 +940,21 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.tune_mixer(&text[..end]);
         }
         let r = mind.learn_bulk(&text);
+        if matches!(s.logos, Logos::Yes | Logos::Control)
+            && logos_search.is_none()
+            && s.mind.is_none()
+            && read_bytes >= s.logos_bytes
+        {
+            eprintln!(
+                "bench: Logos search on {} positions",
+                mind.logos_positions()
+            );
+            let t = Instant::now();
+            let found =
+                mind.train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
+            mind.set_logos_keep(0);
+            logos_search = Some((found, read_bytes, t.elapsed().as_millis()));
+        }
         if let Some((run, _)) = &mut concepts {
             if s.concept_reorganize && n_train as usize >= run.works_read {
                 run.learn(&text);
@@ -949,7 +1074,9 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     // Cold: a new mind writes the held-out works as real bits; another new mind decodes them;
     // the plain PPM measures the same text at the same time, in its own thread.
     let cold_bytes = (held_text.len() as u64 * 40).clamp(64 << 20, s.memory);
-    let (near, mixer, words) = (s.near, s.mixer, s.words);
+    let (near, mixer, words, skip) = (s.near, s.mixer, s.words, s.skip_redundant);
+    let levels = mind.levels();
+    let programs = mind.logos().to_vec();
     let lexicon = mind.concepts().clone();
     eprintln!("bench: cold PPM and encode/decode start");
     let cold_start = Instant::now();
@@ -958,19 +1085,25 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         let mut cold_mind = Mind::with_memory(cold_bytes);
         cold_mind.set_near(near);
         cold_mind.set_mixer(mixer);
+        cold_mind.set_levels(levels);
+        let _ = cold_mind.set_logos(programs.clone());
         set_words(&mut cold_mind, words);
         if concepts.is_some() {
             cold_mind.set_concepts(lexicon.clone());
         }
+        cold_mind.set_skip_redundant(skip);
         let (coded, cold) = cold_mind.encode(&held_text);
         drop(cold_mind);
         let mut decoder = Mind::with_memory(cold_bytes);
         decoder.set_near(near);
         decoder.set_mixer(mixer);
+        decoder.set_levels(levels);
+        let _ = decoder.set_logos(programs.clone());
         set_words(&mut decoder, words);
         if concepts.is_some() {
             decoder.set_concepts(lexicon.clone());
         }
+        decoder.set_skip_redundant(skip);
         let decoded = decoder
             .decode(&coded)
             .map(|t| t == held_text)
@@ -1071,6 +1204,44 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             "mixer       learns in training: the first {} KB of every training work, coded frozen before the work is learned",
             s.tune >> 10
         );
+    }
+    if levels == monade_core::mixer::Levels::Two {
+        let _ = writeln!(
+            out,
+            "levels      2: planes of units and of words, 8 slots each; 4 mixers on every input (top order, count, top word slot, concept of the last word), then a final mixer"
+        );
+    }
+    match (&logos_search, s.logos) {
+        (Some((found, at, ms)), mode) => {
+            let _ = writeln!(
+                out,
+                "logos       {}search after {} MB of training: {} programs tried on {} positions (MDL, chosen on the first half, confirmed on the second, price log2 K) · {} accepted · {ms} ms",
+                if mode == Logos::Control { "CONTROL (targets moved) " } else { "" },
+                at >> 20,
+                found.tried,
+                found.positions,
+                found.found.len()
+            );
+            for f in &found.found {
+                let _ = writeln!(
+                    out,
+                    "logos         {} · {} bits saved on the second half beyond its cost ({} bits)",
+                    describe_logos(&f.program),
+                    f.gain_q16 >> 16,
+                    f.program.bits()
+                );
+            }
+        }
+        (None, Logos::Ordinary) => {
+            let _ = writeln!(
+                out,
+                "logos       CONTROL of capacity: 4 ordinary contexts of the author in the slots of Logos"
+            );
+            for l in mind.logos() {
+                let _ = writeln!(out, "logos         {}", describe_logos(&l.program));
+            }
+        }
+        _ => {}
     }
     let _ = writeln!(
         out,
@@ -1292,6 +1463,10 @@ mod tests {
             groups: false,
             per_work: None,
             tune: 0,
+            skip_redundant: false,
+            levels: monade_core::mixer::Levels::One,
+            logos: Logos::No,
+            logos_bytes: LOGOS_BYTES,
             save: None,
             census: false,
         };
@@ -1354,6 +1529,10 @@ mod tests {
             groups: false,
             per_work: None,
             tune: 0,
+            skip_redundant: false,
+            levels: monade_core::mixer::Levels::One,
+            logos: Logos::No,
+            logos_bytes: LOGOS_BYTES,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1433,6 +1612,10 @@ mod tests {
             groups: false,
             per_work: None,
             tune: 0,
+            skip_redundant: false,
+            levels: monade_core::mixer::Levels::One,
+            logos: Logos::No,
+            logos_bytes: LOGOS_BYTES,
             save: None,
             census: false,
         };
@@ -1520,6 +1703,10 @@ mod tests {
             groups: false,
             per_work: None,
             tune: 0,
+            skip_redundant: false,
+            levels: monade_core::mixer::Levels::One,
+            logos: Logos::No,
+            logos_bytes: LOGOS_BYTES,
             save: None,
             census: false,
         };

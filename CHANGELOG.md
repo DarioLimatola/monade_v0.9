@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.13 — unreleased (levels and Logos; experimental)
+
+- **Two levels of the neural part (`mixer::Levels`, bench `--levels 1|2`, default 1):** two
+  planes of 8 input slots (units: orders 0 … 6 and the longer of 7 and 8; words: the last 2, 3,
+  4 words, the group, 4 slots of Logos); a first level of 4 mixers that all see every input,
+  each with its own weight sets (top order × decision, top order × count, top word slot ×
+  decision, first digit of the concept of the last word × decision); a final mixer that learns
+  to join them (starts at the average); every mixer learns from its own error. The flag (new or
+  known unit) the same way with 2 mixers. Integers only. One level is unchanged to the byte
+  (golden test `the_mixer_of_one_level_is_unchanged`); a mind with two levels saves the arena
+  `mixer` at version 4 (a mind of one level reads as before).
+- **Logos, the first interpreter (`logos.rs`):** D34 words of recursion 1 (opcode | mode,
+  operands in `D0 … D4`, constant in `V`), a verifier (1 … 8 words, every mode defined, every
+  register written before it is read, `CALL` return last and only last, primitive 0 only), the
+  pre-decoded program on 8 registers of 64 bits, wrapping integers. First use: a program
+  computes the key of a context of the plane of words (in the same table). Tested: the program
+  of the last k words gives exactly the key of the mind's context of k words.
+- **Training of Logos (`Mind::train_logos`, `logos::search`; bench `--logos
+  yes|no|control|ordinary`, `--logos-mb MB`):** after the first MB of training, 756 programs
+  (1 to 3 of the last 8 words, the last 4 to 6, by identity or concept digits, with or without
+  the tail) are tried on the last 16,384 words learned, as an MDL choice: prequential
+  Witten-Bell over the context of the last 2 words; gain minus the length of the program;
+  shortlist on the first half, confirmed on the second minus log2 K, at the 95 % lower bound
+  over blocks of 256 words. At most 4 accepted, in the slots of Logos. `control` moves the
+  targets (nothing should pass); `ordinary` puts 4 contexts written by the author in the same
+  slots (control of capacity). Programs are saved in the new arena `logos` (optional: minds
+  saved before read with no programs). Never trained while coding.
+
 ## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
 
 - **Word format D34 replaces the v1 vector (`vector.rs`, `docs/spec/bits-v1.md`; Ludus v2

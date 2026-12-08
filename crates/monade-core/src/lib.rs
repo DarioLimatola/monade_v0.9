@@ -39,6 +39,8 @@
 //!
 //! - [`vsa`]: vectors of groups: up to 8 blocks joined by role and majority, the parts readable back.
 //! - [`concepts`]: the semantic octal address of the words: split by 8 on their signatures.
+//! - [`logos`]: the first interpreter of Logos (D34 words, verifier, 8 registers) and the search of
+//!   its programs (keys of contexts of the plane of words, chosen by MDL).
 //!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
@@ -49,6 +51,7 @@ pub mod atom;
 pub mod coder;
 pub mod concepts;
 pub mod dict;
+pub mod logos;
 pub mod mind;
 pub mod mix;
 pub mod mixer;

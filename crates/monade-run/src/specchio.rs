@@ -320,6 +320,10 @@ impl Specchio {
                 tune: 0,
                 save: None,
                 census: false,
+                skip_redundant: false,
+                levels: monade_core::mixer::Levels::One,
+                logos: bench::Logos::No,
+                logos_bytes: bench::LOGOS_BYTES,
             };
             match bench::run(&corpus, &s) {
                 Ok(out) => out,

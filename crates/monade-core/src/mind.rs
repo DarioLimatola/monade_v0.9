@@ -69,7 +69,7 @@ const NEAR_RING: usize = 8;
 /// (see CHANGELOG); kept as a setting until the pre-registered run decides.
 pub const NEAR_DEFAULT: u32 = 0;
 /// The seed of the space (the genesis seed, locked).
-const SEED: u64 = 0x4d4f_4e41_4445_0001;
+pub(crate) const SEED: u64 = 0x4d4f_4e41_4445_0001;
 /// Bits of the scar filter.
 const SCAR_BITS: usize = 1 << 22;
 
@@ -144,8 +144,11 @@ impl Reading {
 pub struct Sleep {
     /// Links before the sleep.
     pub links_before: u64,
-    /// Links deleted (each leaves a scar, except those of unreliable contexts).
+    /// Links deleted (each leaves a scar, except those of unreliable contexts and of packed
+    /// single contexts).
     pub deleted: u64,
+    /// Packed single contexts deleted (no scar: a pack keeps no key; 0.9.12).
+    pub packed_deleted: u64,
     /// Contexts removed (left without links, or unreliable).
     pub contexts_removed: u64,
     /// Unreliable contexts removed (decision 2C: wrong more often than used).
@@ -262,6 +265,24 @@ pub struct Mind {
     /// The centre of every concept of the words (512, then the zero block for `NONE`),
     /// derived from `concept_tree` (the vectors of the groups, fast).
     concept_centres: Vec<crate::word::Block>,
+    /// The programs of Logos (0.9.13): each computes the key of a context of the plane of
+    /// words, in its slot (0 … 3) of the mixer with two levels (saved: arena `logos`).
+    logos: Vec<LogosSlot>,
+    /// The positions kept for the search of programs (window, next word): at most
+    /// `logos_keep` of the last words learned (0: none kept). Not saved.
+    logos_buffer: Vec<(crate::logos::Window, u32)>,
+    logos_keep: usize,
+}
+
+/// A program of Logos in a slot of the mixer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogosSlot {
+    /// The slot of the plane of words (0 … [`crate::mixer::LOGOS_SLOTS`] − 1).
+    pub slot: u8,
+    /// The program.
+    pub program: crate::logos::Verified,
+    /// Bits it saved when it was chosen (Q16; 0 for a program of the author).
+    pub gain_q16: i64,
 }
 
 /// The attention window over words (0.9.12, [`Mind::set_words`]): the last words read,
@@ -279,6 +300,8 @@ struct Words {
     concepts: bool,
     /// The concept of the group of the last [`GROUP_WORDS`] words (2 digits), if any.
     group: Option<u16>,
+    /// The ids of the last words, beside their concepts (0.9.13, read by Logos).
+    ids: Vec<u32>,
 }
 
 /// The words kept by the window: the longest word context.
@@ -305,6 +328,39 @@ impl Words {
             self.tail = AFTER_WORD;
         } else {
             self.tail = id;
+        }
+    }
+
+    /// The window as Logos reads it (0.9.13): the last 8 words, ids and concepts, the tail,
+    /// the group.
+    fn logos_window(&self) -> crate::logos::Window {
+        let mut w = crate::logos::Window {
+            tail: self.tail,
+            group: self.group,
+            ..crate::logos::Window::default()
+        };
+        let ids = self.ids.iter().rev().skip(self.lag);
+        let concepts = self.last.iter().rev().skip(self.lag);
+        for (p, (&id, &c)) in ids.zip(concepts).take(8).enumerate() {
+            w.ids[p] = id;
+            if self.concepts {
+                w.concepts[p] = u16::try_from(c).unwrap_or(crate::concepts::NONE);
+            }
+            w.len = p as u8 + 1;
+        }
+        w
+    }
+
+    /// The selector of the mixers with two levels: the first digit of the concept of the last
+    /// word (0 … 7), 8 without concepts or without a word.
+    fn selector(&self) -> u64 {
+        let last = self.last.iter().rev().nth(self.lag);
+        match (self.concepts, last) {
+            (true, Some(&a)) => match u16::try_from(a) {
+                Ok(a) if a != crate::concepts::NONE => u64::from(crate::concepts::prefix(a, 1)),
+                _ => 8,
+            },
+            _ => 8,
         }
     }
 
@@ -457,6 +513,9 @@ impl Mind {
             concept_tree: crate::concepts::Tree::default(),
             group_tree: crate::concepts::Tree::default(),
             concept_centres: Vec::new(),
+            logos: Vec::new(),
+            logos_buffer: Vec::new(),
+            logos_keep: 0,
         }
     }
 
@@ -613,6 +672,12 @@ impl Mind {
             id.unwrap_or(u32::MAX)
         };
         window.push(v, word);
+        if word {
+            window.ids.push(id.unwrap_or(u32::MAX));
+            if window.ids.len() > WORDS_KEPT + window.lag {
+                window.ids.remove(0);
+            }
+        }
         if word && window.concepts && !self.group_tree.is_empty() {
             window.group = (window.last.len() >= GROUP_WORDS).then(|| {
                 let c: Vec<u16> = window.last[window.last.len() - GROUP_WORDS..]
@@ -639,6 +704,10 @@ impl Mind {
         let mut chain = self.chain(history);
         if self.mixed && self.words {
             chain.extend(window.keys());
+            if self.mixer.levels() == crate::mixer::Levels::Two {
+                chain.push((crate::mixer::SELECTOR, window.selector()));
+                chain.extend(self.logos_keys(window));
+            }
         }
         chain
     }
@@ -647,6 +716,100 @@ impl Mind {
     /// Not saved (the mixer's learned state is: arena `mixer`); encoder and decoder must agree.
     pub fn set_mixer(&mut self, on: bool) {
         self.mixed = on;
+    }
+
+    /// A measure (0.9.12): the mixer leaves out a single context whose unit is its parent's
+    /// first guess, as if pruned (not saved; encoder and decoder must agree).
+    pub fn set_skip_redundant(&mut self, on: bool) {
+        self.mixer.skip_redundant = on;
+    }
+
+    /// The levels of the neural part of the mixer (0.9.13, [`crate::mixer::Levels`]). A new
+    /// mixer: set them before learning. Saved with the mixer (arena `mixer`).
+    pub fn set_levels(&mut self, levels: crate::mixer::Levels) {
+        if self.mixer.levels() != levels {
+            let skip = self.mixer.skip_redundant;
+            self.mixer = Mixer::with_levels(levels);
+            self.mixer.skip_redundant = skip;
+        }
+    }
+
+    /// The keys of the contexts of the programs of Logos on a window (two levels only).
+    fn logos_keys(&self, window: &Words) -> Vec<(i8, u64)> {
+        if self.logos.is_empty() || self.mixer.levels() != crate::mixer::Levels::Two {
+            return Vec::new();
+        }
+        let w = window.logos_window();
+        self.logos
+            .iter()
+            .filter_map(|l| {
+                let o = crate::mixer::SLOTS + usize::from(l.slot);
+                l.program.run(&w).map(|k| (o as i8, k))
+            })
+            .collect()
+    }
+
+    /// The programs of Logos ([`Mind::train_logos`], [`Mind::set_logos`]).
+    pub fn logos(&self) -> &[LogosSlot] {
+        &self.logos
+    }
+
+    /// Sets the programs of Logos (the author's, or a control); slots beyond
+    /// [`crate::mixer::LOGOS_SLOTS`] are refused. Used with two levels and the window over words.
+    pub fn set_logos(&mut self, programs: Vec<LogosSlot>) -> Result<(), MindError> {
+        if programs
+            .iter()
+            .any(|p| usize::from(p.slot) >= crate::mixer::LOGOS_SLOTS)
+        {
+            return Err(MindError("a Logos slot is beyond 3".into()));
+        }
+        self.logos = programs;
+        Ok(())
+    }
+
+    /// Keeps the last `n` positions of the words learned in bulk (window, next word) for
+    /// [`Mind::train_logos`] (0: none; the buffer is not saved).
+    pub fn set_logos_keep(&mut self, n: usize) {
+        self.logos_keep = n;
+        let extra = self.logos_buffer.len().saturating_sub(n);
+        self.logos_buffer.drain(..extra);
+    }
+
+    /// The positions kept for the search of Logos.
+    pub fn logos_positions(&self) -> usize {
+        self.logos_buffer.len().min(self.logos_keep)
+    }
+
+    /// The training of Logos (0.9.13): searches programs on the positions kept
+    /// ([`crate::logos::search`], an MDL choice confirmed on the second half) and puts the
+    /// accepted ones in the free slots of the plane of words (at most `max`). `shift` is the
+    /// control (targets moved: nothing should pass). Only between readings, never while
+    /// coding: encoder and decoder see the same programs.
+    pub fn train_logos(&mut self, shift: bool, max: usize) -> crate::logos::Search {
+        let free = crate::mixer::LOGOS_SLOTS
+            .saturating_sub(self.logos.len())
+            .min(max);
+        let from = self
+            .logos_buffer
+            .len()
+            .saturating_sub(self.logos_keep.max(1));
+        let found = crate::logos::search(&self.logos_buffer[from..], shift, free);
+        for f in &found.found {
+            let slot = (0..crate::mixer::LOGOS_SLOTS as u8)
+                .find(|s| self.logos.iter().all(|l| l.slot != *s))
+                .unwrap_or(0);
+            self.logos.push(LogosSlot {
+                slot,
+                program: f.program.clone(),
+                gain_q16: f.gain_q16,
+            });
+        }
+        found
+    }
+
+    /// The levels of the neural part ([`Mind::set_levels`]).
+    pub fn levels(&self) -> crate::mixer::Levels {
+        self.mixer.levels()
     }
 
     /// Whether the octal mixer codes ([`Mind::set_mixer`]).
@@ -1368,6 +1531,15 @@ impl Mind {
                 for (_, key) in self.window.keys() {
                     obs.push((key, id, init));
                 }
+                for (_, key) in self.logos_keys(&self.window) {
+                    obs.push((key, id, init));
+                }
+                if self.logos_keep > 0 && is_word_unit(unit) {
+                    if self.logos_buffer.len() >= 2 * self.logos_keep {
+                        self.logos_buffer.drain(..self.logos_keep);
+                    }
+                    self.logos_buffer.push((self.window.logos_window(), id));
+                }
             }
             self.remember_near();
             self.history.push(id);
@@ -1488,9 +1660,12 @@ impl Mind {
     }
 
     /// The names of the arenas, in the order they are written and read.
-    pub const ARENAS: [&'static str; 8] = [
-        "units", "contexts", "near", "spelling", "scars", "state", "see", "mixer",
+    pub const ARENAS: [&'static str; 9] = [
+        "units", "contexts", "near", "spelling", "scars", "state", "see", "mixer", "logos",
     ];
+
+    /// The arenas a mind saved by an older Monade may lack (read as empty).
+    pub const OPTIONAL_ARENAS: [&'static str; 1] = ["logos"];
 
     /// Writes one arena (canonical: the same mind gives the same bytes).
     pub fn write_arena(&self, name: &str, w: &mut dyn Write) -> io::Result<()> {
@@ -1558,6 +1733,22 @@ impl Mind {
                 }
             }
             "mixer" => self.mixer.write(w)?,
+            "logos" => {
+                // The programs: their number (u32), then each: slot, length, 2 bytes zero,
+                // the gain (i64), the D34 words of the program.
+                w.write_all(&(self.logos.len() as u32).to_le_bytes())?;
+                for l in &self.logos {
+                    let code = l.program.code();
+                    w.write_all(&[l.slot, code.len() as u8, 0, 0])?;
+                    w.write_all(&l.gain_q16.to_le_bytes())?;
+                    for i in code {
+                        let b = i.to_word().map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "a Logos word")
+                        })?;
+                        w.write_all(&b)?;
+                    }
+                }
+            }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown arena")),
         }
         Ok(())
@@ -1653,11 +1844,38 @@ impl Mind {
                 self.see = See::from_cells(cells).ok_or_else(bad)?;
             }
             "mixer" => {
-                if size != Mixer::BYTES {
+                if size != Mixer::BYTES && size != Mixer::bytes(crate::mixer::Levels::Two) {
                     return Err(bad());
                 }
                 self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
                 rd.left = 0;
+            }
+            "logos" => {
+                let n = rd.u32().ok_or_else(bad)?;
+                let mut programs = Vec::new();
+                for _ in 0..n.min(crate::mixer::LOGOS_SLOTS as u32 + 1) {
+                    let head = rd.take(12).ok_or_else(bad)?;
+                    let (slot, len) = (head[0], usize::from(head[1]));
+                    let mut g = [0u8; 8];
+                    g.copy_from_slice(&head[4..12]);
+                    let mut code = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let b = rd.take(8).ok_or_else(bad)?;
+                        let mut word = [0u8; 8];
+                        word.copy_from_slice(&b);
+                        code.push(crate::logos::Instr::from_word(word).map_err(|_| bad())?);
+                    }
+                    let program = crate::logos::verify(&code).map_err(|_| bad())?;
+                    programs.push(LogosSlot {
+                        slot,
+                        program,
+                        gain_q16: i64::from_le_bytes(g),
+                    });
+                }
+                if rd.left != 0 {
+                    return Err(bad());
+                }
+                self.set_logos(programs).map_err(|_| bad())?;
             }
             _ => return Err(MindError(format!("unknown arena {name}"))),
         }
@@ -1689,10 +1907,12 @@ impl Mind {
     pub fn from_arenas(arenas: &[(String, Vec<u8>)]) -> Result<Mind, MindError> {
         let mut m = Mind::new();
         for name in Mind::ARENAS {
-            let (_, b) = arenas
-                .iter()
-                .find(|(n, _)| n == name)
-                .ok_or_else(|| MindError(format!("arena {name} missing")))?;
+            let Some((_, b)) = arenas.iter().find(|(n, _)| n == name) else {
+                if Mind::OPTIONAL_ARENAS.contains(&name) {
+                    continue;
+                }
+                return Err(MindError(format!("arena {name} missing")));
+            };
             m.read_arena(name, &mut b.as_slice(), b.len() as u64)?;
         }
         Ok(m)
@@ -2278,6 +2498,158 @@ mod tests {
             sum.pop();
         }
         assert_eq!(sum, one);
+    }
+
+    /// The golden of the mixer of one level (0.9.13, before the levels): the code and the
+    /// learned arena of a fixed text, with and without the window over words, stay the same
+    /// to the byte.
+    #[test]
+    fn the_mixer_of_one_level_is_unchanged() {
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let mut got = Vec::new();
+        for words in [false, true] {
+            let mut a = Mind::new();
+            a.set_mixer(true);
+            a.set_words(words);
+            let (bytes, _) = a.encode(&text);
+            let mut arena = Vec::new();
+            a.write_arena("mixer", &mut arena).unwrap();
+            got.push(blake3::hash(&bytes).to_hex()[..16].to_string());
+            got.push(blake3::hash(&arena).to_hex()[..16].to_string());
+        }
+        assert_eq!(
+            got,
+            [
+                "97dceb9b4af5421e",
+                "35a27c4e28bc7952",
+                "a829da05a7c26e87",
+                "63435be18f5096cc"
+            ]
+        );
+    }
+
+    /// Two levels (0.9.13): the code is valid and round-trips, the decoder learns exactly as
+    /// the encoder, the mind is saved and read on exactly, and a mind of one level does not
+    /// read as one of two (control).
+    #[test]
+    fn the_mixer_of_two_levels_round_trips_and_is_saved() {
+        use crate::mixer::Levels;
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let two = || {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_words(true);
+            m.set_levels(Levels::Two);
+            m
+        };
+        let mut a = two();
+        let (bytes, r) = a.encode(&text);
+        mixer_code_is_complete(&a);
+        let mut b = two();
+        assert_eq!(b.decode(&bytes).unwrap(), text);
+        let (sa, sb) = (a.to_arenas(), b.to_arenas());
+        assert!(sa[..5] == sb[..5] && sa[6..] == sb[6..]);
+        assert_eq!(r, two().read(&text));
+        let saved: Vec<(String, Vec<u8>)> = a
+            .to_arenas()
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), b))
+            .collect();
+        let c = Mind::from_arenas(&saved).unwrap();
+        assert_eq!(c.levels(), Levels::Two);
+        assert_eq!(c.mixer, a.mixer);
+        // A mind of one level decodes something else.
+        let mut e = Mind::new();
+        e.set_mixer(true);
+        e.set_words(true);
+        assert_ne!(e.decode(&bytes).ok(), Some(text));
+    }
+
+    /// Logos (0.9.13): the program of the last `k` words computes exactly the key of the
+    /// context of the last `k` words of the window (`k` = 2, 3, 4).
+    #[test]
+    fn a_logos_program_equals_the_context_of_words() {
+        let mut w = Words::default();
+        let mut m = Mind::new();
+        for (i, u) in ["il", " ", "cane", " ", "dorme", " ", "sempre", ","]
+            .iter()
+            .enumerate()
+        {
+            m.push_window(&mut w, Some(i as u32 * 7 + 1), u);
+        }
+        let keys: Vec<(i8, u64)> = w.keys().collect();
+        assert_eq!(keys.len(), 3);
+        for k in 2..=4u8 {
+            let positions: Vec<u8> = (0..k).collect();
+            let p = crate::logos::verify(&crate::logos::words_program(
+                &positions,
+                0,
+                true,
+                u32::from(k),
+            ))
+            .unwrap();
+            assert_eq!(
+                p.run(&w.logos_window()),
+                Some(keys[usize::from(k) - 2].1),
+                "{k}"
+            );
+        }
+        m.set_words(true);
+        assert_eq!(m.window.logos_window().len, 0);
+    }
+
+    /// Logos with two levels: programs in the slots of the plane of words code validly,
+    /// round-trip, and are saved and read back with the mind; a mind without the arena
+    /// `logos` (older) still reads.
+    #[test]
+    fn logos_programs_round_trip_and_are_saved() {
+        use crate::logos::{verify, words_program};
+        use crate::mixer::Levels;
+        let text = format!("{TEXT} {TEXT} Ahi, è dura! 42 × 7 = 294.\n{TEXT}");
+        let programs: Vec<LogosSlot> = [(0u8, vec![0u8, 2]), (3, vec![1])]
+            .into_iter()
+            .map(|(slot, pos)| LogosSlot {
+                slot,
+                program: verify(&words_program(&pos, 0, true, 50 + u32::from(slot))).unwrap(),
+                gain_q16: -3,
+            })
+            .collect();
+        let make = || {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_words(true);
+            m.set_levels(Levels::Two);
+            m.set_logos(programs.clone()).unwrap();
+            m
+        };
+        let mut a = make();
+        let (bytes, r) = a.encode(&text);
+        mixer_code_is_complete(&a);
+        assert_eq!(make().decode(&bytes).unwrap(), text);
+        // The programs take part: without them the code differs.
+        let mut plain = make();
+        plain.set_logos(Vec::new()).unwrap();
+        assert_ne!(plain.read(&text), r);
+        let saved: Vec<(String, Vec<u8>)> = a
+            .to_arenas()
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), b))
+            .collect();
+        let b = Mind::from_arenas(&saved).unwrap();
+        assert_eq!(b.logos(), a.logos());
+        let older: Vec<(String, Vec<u8>)> = saved
+            .iter()
+            .filter(|(n, _)| n != "logos")
+            .cloned()
+            .collect();
+        assert!(Mind::from_arenas(&older).unwrap().logos().is_empty());
+        let mut bad = make();
+        assert!(bad
+            .set_logos(vec![LogosSlot {
+                slot: 4,
+                ..programs[0].clone()
+            }])
+            .is_err());
     }
 
     #[test]
