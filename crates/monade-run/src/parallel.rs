@@ -270,72 +270,54 @@ pub fn run(dir: &Path, control: bool) -> io::Result<String> {
     let it = read_sentences(&dir.join("ita_sentences.tsv"))?;
     let en = read_sentences(&dir.join("eng_sentences.tsv"))?;
     let de = read_sentences(&dir.join("deu_sentences.tsv"))?;
-    let mut groups: Vec<(u64, u64, u64)> = Vec::new();
-    for (file, other) in [("ita-eng_links.tsv", 1), ("ita-deu_links.tsv", 2)] {
-        for (a, b) in read_links(&dir.join(file))? {
-            if it.sentences.contains_key(&a) {
-                groups.push((a, other, b));
-            }
-        }
-    }
-    groups.sort_unstable();
-    // The control: every English and German sentence goes with the Italian sentence of
-    // another link (a fixed permutation of the links, by hash).
-    if control {
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by_key(|&i| (mix64(i as u64 ^ 0x5eed), i));
-        let others: Vec<(u64, u64)> = order.iter().map(|&i| (groups[i].1, groups[i].2)).collect();
-        for (g, (l, s)) in groups.iter_mut().zip(others) {
-            g.1 = l;
-            g.2 = s;
-        }
-        groups.sort_unstable();
-    }
-    let mut occ_it: Vec<(u64, &Vec<String>)> = Vec::new();
-    let mut occ_en = Vec::new();
-    let mut occ_de = Vec::new();
-    let mut last = None;
-    for &(a, l, b) in &groups {
-        if last != Some(a) {
-            if let Some(ws) = it.sentences.get(&a) {
-                occ_it.push((a, ws));
-            }
-            last = Some(a);
-        }
-        let lang = if l == 1 { &en } else { &de };
-        if let Some(ws) = lang.sentences.get(&b) {
-            if l == 1 {
-                occ_en.push((a, ws));
-            } else {
-                occ_de.push((a, ws));
-            }
-        }
-    }
-    let (si, se, sd) = (
-        signatures(&occ_it),
-        signatures(&occ_en),
-        signatures(&occ_de),
-    );
+    // Each pair of languages learns from its own links: every link is a group of two sentences
+    // (no union-find: chained links join most of Tatoeba into one giant group). Without the
+    // English-German file, English and German meet through the Italian sentence (pivot).
+    let le = read_links(&dir.join("ita-eng_links.tsv"))?;
+    let ld = read_links(&dir.join("ita-deu_links.tsv"))?;
+    let ed_path = dir.join("eng-deu_links.tsv");
+    let direct = ed_path.exists();
+    let by_link = |i: usize, _: u64| i as u64;
+    let by_other = |_: usize, other: u64| other;
+    let pairs: [(&str, Signs, Signs, usize); 3] = {
+        let (a, b) = (side(&le, &it, by_link), side(&le, &en, by_link));
+        let n_ie = a.len();
+        let ie = (signatures(&a), signatures(&rearrange(b, control)));
+        let (a, b) = (side(&ld, &it, by_link), side(&ld, &de, by_link));
+        let n_id = a.len();
+        let id = (signatures(&a), signatures(&rearrange(b, control)));
+        let (a, b) = if direct {
+            let l = read_links(&ed_path)?;
+            (side(&l, &en, by_link), side(&l, &de, by_link))
+        } else {
+            (side(&le, &en, by_other), side(&ld, &de, by_other))
+        };
+        let n_ed = a.len().min(b.len());
+        let ed = (signatures(&a), signatures(&rearrange(b, control)));
+        [
+            ("it → en", ie.0, ie.1, n_ie),
+            ("it → de", id.0, id.1, n_id),
+            ("en → de", ed.0, ed.1, n_ed),
+        ]
+    };
     let mut out = String::new();
-    let _ = writeln!(
+    let _ =
+        writeln!(
         out,
-        "PARALLEL  {}{} aligned Italian sentences · {} English · {} German links · {} words per language",
+        "PARALLEL  {}aligned pairs: {} it-en · {} it-de · {} en-de ({}) · {} words per language",
         if control { "CONTROL (alignment rearranged) · " } else { "" },
-        occ_it.len(),
-        occ_en.len(),
-        occ_de.len(),
+        pairs[0].3,
+        pairs[1].3,
+        pairs[2].3,
+        if direct { "direct links" } else { "through the Italian sentence" },
         TOP
     );
     let _ = writeln!(
         out,
         "measure   for each gold word, its translation among the {TOP} most frequent words of the other language, by Hamming distance of the cross-lingual signatures (512 bits)"
     );
-    for (name, a, b, pick) in [
-        ("it → en", &si, &se, 0),
-        ("it → de", &si, &sd, 1),
-        ("en → de", &se, &sd, 2),
-    ] {
-        let pairs: Vec<(&str, &str)> = GOLD
+    for (pick, (name, a, b, _)) in pairs.iter().enumerate() {
+        let gold: Vec<(&str, &str)> = GOLD
             .iter()
             .map(|g| match pick {
                 0 => (g.0, g.1),
@@ -343,7 +325,7 @@ pub fn run(dir: &Path, control: bool) -> io::Result<String> {
                 _ => (g.1, g.2),
             })
             .collect();
-        let (h1, h8, f1, n) = score(a, b, &pairs);
+        let (h1, h8, f1, n) = score(a, b, &gold);
         let pc = |x: usize| (100 * x).checked_div(n).unwrap_or(0);
         let _ = writeln!(
             out,
@@ -359,6 +341,46 @@ pub fn run(dir: &Path, control: bool) -> io::Result<String> {
         "pass      hit@8 ≥ 50% and above the nearest frequency on every pair of languages; the control must fall to chance (≤ 2%)"
     );
     Ok(out)
+}
+
+/// The sentences of one language found in the links, as (group key, words), sorted by key.
+/// `key` gets the link's position and the id at the other end.
+fn side<'a>(
+    links: &[(u64, u64)],
+    lang: &'a Lang,
+    key: impl Fn(usize, u64) -> u64,
+) -> Vec<(u64, &'a Vec<String>)> {
+    let mut v: Vec<(u64, &Vec<String>)> = links
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(x, y))| {
+            let (own, other) = if lang.sentences.contains_key(&x) {
+                (x, y)
+            } else {
+                (y, x)
+            };
+            let ws = lang.sentences.get(&own)?;
+            Some((key(i, other), ws))
+        })
+        .collect();
+    v.sort_by_key(|x| x.0);
+    v
+}
+
+/// The control: with `on`, the group keys of one side are permuted (a fixed permutation by
+/// hash), so that the sentences meet the wrong translations.
+fn rearrange(v: Vec<(u64, &Vec<String>)>, on: bool) -> Vec<(u64, &Vec<String>)> {
+    if !on {
+        return v;
+    }
+    let mut keys: Vec<u64> = v.iter().map(|x| x.0).collect();
+    keys.dedup();
+    let mut moved = keys.clone();
+    moved.sort_by_key(|&k| (mix64(k ^ 0x5eed), k));
+    let map: FixedMap<u64, u64> = keys.into_iter().zip(moved).collect();
+    let mut out: Vec<(u64, &Vec<String>)> = v.into_iter().map(|(k, w)| (map[&k], w)).collect();
+    out.sort_by_key(|x| x.0);
+    out
 }
 
 #[cfg(test)]
@@ -413,8 +435,23 @@ mod tests {
         let r = run(&dir, false).unwrap();
         assert!(r.contains("it → en   7 gold pairs · hit@1 100%"), "{r}");
         assert!(r.contains("it → de   7 gold pairs · hit@1 100%"), "{r}");
+        assert!(r.contains("en → de   7 gold pairs · hit@1 100%"), "{r}");
+        assert!(r.contains("through the Italian sentence"), "{r}");
         let c = run(&dir, true).unwrap();
         assert!(!c.contains("it → en   7 gold pairs · hit@1 100%"), "{c}");
+        // Direct English-German links, chained to the others: still one group per link.
+        let mut l = String::new();
+        let mut id = 1u64;
+        while id + 2 < 3 * 7 * 40 {
+            let _ = writeln!(l, "{}\t{}", id + 1, id + 2);
+            id += 3;
+        }
+        std::fs::write(dir.join("eng-deu_links.tsv"), l).unwrap();
+        let r = run(&dir, false).unwrap();
+        assert!(r.contains("direct links"), "{r}");
+        assert!(r.contains("en → de   7 gold pairs · hit@1 100%"), "{r}");
+        let c = run(&dir, true).unwrap();
+        assert!(!c.contains("en → de   7 gold pairs · hit@1 100%"), "{c}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
