@@ -15,6 +15,7 @@ mod mindstore;
 mod ppm;
 mod runs;
 mod specchio;
+mod stats;
 mod store;
 mod talk;
 mod words;
@@ -39,9 +40,10 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--tune-mixer KB] [--census yes]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
+  monade-run compare A B
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
                      [--keep all|nospace|words] [--center yes|no] [--near WORDS]
                      [--gold FILE] [--out FILE] [--vsa yes|no] [--predict yes|no]
@@ -107,6 +109,8 @@ USAGE
            --write-held FILE: writes the keys of the validation and test works of C
            (Wikidata id, else file stem; sorted, one per line) to FILE and stops,
            without training or measuring (the list for `learn --exclude`)
+  compare  two benches on the same works, from their --per-work files: B minus A in bits
+           per character, its 95 % interval (bootstrap over the works), the verdict
   words    word signatures (plane 3, 512 bits each) learned by random indexing from the
            training works of C (never validation or test): counts the units, keeps the K most
            frequent (default 65536), and for each occurrence adds the index vectors of the
@@ -350,6 +354,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "concept-words",
                     "concept-mb",
                     "concept-reorganize",
+                    "groups",
+                    "per-work",
                     "tune-mixer",
                     "memory-mb",
                     "census",
@@ -357,6 +363,10 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                 0,
             )?;
             bench_command(&a)
+        }
+        "compare" => {
+            a.only(&[], 2)?;
+            compare_command(&a)
         }
         "words" => {
             a.only(
@@ -819,6 +829,8 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         concept_words: number(a, "concept-words")?.map_or(bench::CONCEPT_WORDS, |k| k as usize),
         concept_bytes: number(a, "concept-mb")?.map_or(bench::CONCEPT_BYTES, |mb| mb << 20),
         concept_reorganize: yes_no(a, "concept-reorganize", false)?,
+        groups: yes_no(a, "groups", true)?,
+        per_work: a.flag("per-work").map(PathBuf::from),
         tune: number(a, "tune-mixer")?.map_or(0, |kb| kb << 10),
     };
     bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
@@ -831,6 +843,18 @@ fn yes_no(a: &Args, name: &str, default: bool) -> Result<bool, CliError> {
         Some("no") => Ok(false),
         Some(_) => Err(CliError::Usage(format!("--{name} is yes or no"))),
     }
+}
+
+/// `compare A B`: the paired comparison of two benches on the same works (`--per-work`).
+fn compare_command(a: &Args) -> Result<String, CliError> {
+    let read = |p: &str| -> Result<Vec<stats::Work>, CliError> {
+        let path = PathBuf::from(p);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| CliError::Store(StoreError::Io(path.clone(), e)))?;
+        stats::read_per_work(&text).map_err(|e| CliError::Usage(format!("{p}: {e}")))
+    };
+    let (x, y) = (read(&a.positional[0])?, read(&a.positional[1])?);
+    stats::compare(&x, &y).map_err(CliError::Usage)
 }
 
 fn words_command(a: &Args) -> Result<String, CliError> {

@@ -256,6 +256,12 @@ pub struct Mind {
     concepts: crate::concepts::Lexicon,
     /// The centres of the last organization of the concepts ([`Mind::organize_concepts`]).
     concept_tree: crate::concepts::Tree,
+    /// The centres of the concepts of the groups of words ([`Mind::organize_groups`]; empty:
+    /// no groups).
+    group_tree: crate::concepts::Tree,
+    /// The centre of every concept of the words (512, then the zero block for `NONE`),
+    /// derived from `concept_tree` (the vectors of the groups, fast).
+    concept_centres: Vec<crate::word::Block>,
 }
 
 /// The attention window over words (0.9.12, [`Mind::set_words`]): the last words read,
@@ -271,10 +277,16 @@ struct Words {
     lag: usize,
     /// The window holds the concepts of the words (their semantic addresses), not their ids.
     concepts: bool,
+    /// The concept of the group of the last [`GROUP_WORDS`] words (2 digits), if any.
+    group: Option<u16>,
 }
 
 /// The words kept by the window: the longest word context.
-const WORDS_KEPT: usize = crate::mixer::WORD_ORDERS + 1;
+const WORDS_KEPT: usize = GROUP_WORDS;
+/// The longest context of words of the window (words).
+const WORD_KEYS: usize = 4;
+/// The words of a group (concepts of higher order).
+pub const GROUP_WORDS: usize = 8;
 /// The tail of a window whose last unit is a word.
 const AFTER_WORD: u32 = u32::MAX - 1;
 
@@ -304,7 +316,14 @@ impl Words {
         let t = unit_vector(self.tail).rotate_left(29);
         let lag = self.lag;
         let concepts = self.concepts;
-        (2..=WORDS_KEPT)
+        let group = self.group.map(|g| {
+            let acc = t ^ unit_vector(u32::from(g) | 0x4000_0000).rotate_left(5);
+            (
+                (crate::mixer::ORDERS + WORD_KEYS - 1) as i8,
+                mix64(acc ^ 0x27d4_eb2f_1656_67c5),
+            )
+        });
+        (2..=WORD_KEYS)
             .filter(move |&k| self.last.len() >= k + lag)
             .map(move |k| {
                 let mut acc = t;
@@ -326,6 +345,7 @@ impl Words {
                 let key = mix64(acc ^ (k as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f) ^ salt);
                 ((crate::mixer::ORDERS + k - 2) as i8, key)
             })
+            .chain(group)
     }
 }
 
@@ -435,6 +455,8 @@ impl Mind {
             window: Words::default(),
             concepts: crate::concepts::Lexicon::default(),
             concept_tree: crate::concepts::Tree::default(),
+            group_tree: crate::concepts::Tree::default(),
+            concept_centres: Vec::new(),
         }
     }
 
@@ -504,23 +526,107 @@ impl Mind {
                 .filter(|(w, a)| self.concepts.get(w) != *a)
                 .count()
         };
+        self.concept_centres = (0..512u16)
+            .map(|a| tree.centre(a, DEPTH).unwrap_or(crate::word::Block::ZERO))
+            .chain([crate::word::Block::ZERO])
+            .collect();
         self.concept_tree = tree;
         self.set_concepts(Lexicon::new(&words, spelling));
         changed
     }
 
-    /// The concepts of the words ([`Mind::set_concepts`]).
-    pub fn concepts(&self) -> &crate::concepts::Lexicon {
-        &self.concepts
+    /// The vector of a group of words (their concepts): the majority of the centres of their
+    /// concepts, with a fixed tie breaker (no order: a semantic field).
+    fn group_vector(&self, concepts: &[u16]) -> crate::word::Block {
+        use crate::word::{majority, Block, Word};
+        const TIE: Block = Block([
+            Word::new(0x9e37_79b9_7f4a_7c15),
+            Word::new(0xbf58_476d_1ce4_e5b9),
+            Word::new(0x94d0_49bb_1331_11eb),
+            Word::new(0x2545_f491_4f6c_dd1d),
+            Word::new(0xd6e8_feb8_6659_fd93),
+            Word::new(0xa076_1d64_78bd_642f),
+            Word::new(0xe703_7ed1_a0b4_28db),
+            Word::new(0x8ebc_6af0_9c88_c6e3),
+        ]);
+        let zero = Block::ZERO;
+        let mut all: Vec<&[Word]> = concepts
+            .iter()
+            .map(|&a| {
+                let b = self.concept_centres.get(usize::from(a)).unwrap_or(&zero);
+                &b.0[..]
+            })
+            .collect();
+        if all.len().is_multiple_of(2) {
+            all.push(&TIE.0[..]);
+        }
+        let mut out = Block::ZERO;
+        if !all.is_empty() {
+            let _ = majority(&all, &mut out.0);
+        }
+        out
     }
 
-    /// What the window holds for a unit: the concept of a word (with concepts) or the id.
-    fn window_id(&self, id: Option<u32>, unit: &str) -> u32 {
-        if self.window.concepts && is_word_unit(unit) {
+    /// Organizes (or reorganizes) the concepts of higher order (plan P1, round 6): the groups
+    /// of words in `windows` (each the [`GROUP_WORDS`] words before a word, as units), as the
+    /// vectors of their concepts, split by 8 for 3 levels from the last organization (as the
+    /// concepts of the words). Then the window gives the mixer the concept of the group of the
+    /// last words (2 digits), the contexts of a semantic field that grows with training.
+    /// Needs the concepts of the words ([`Mind::organize_concepts`]). Returns how many sample
+    /// groups changed concept.
+    pub fn organize_groups(&mut self, windows: &[Vec<&str>]) -> usize {
+        use crate::concepts::{organize, DEPTH};
+        if self.concept_tree.is_empty() || windows.is_empty() {
+            return 0;
+        }
+        let vs: Vec<crate::word::Block> = windows
+            .iter()
+            .map(|w| {
+                let c: Vec<u16> = w.iter().map(|u| self.concepts.get(u)).collect();
+                self.group_vector(&c)
+            })
+            .collect();
+        let last: Vec<u16> = if self.group_tree.is_empty() {
+            Vec::new()
+        } else {
+            vs.iter()
+                .map(|v| self.group_tree.locate(v, DEPTH))
+                .collect()
+        };
+        let ids: Vec<u32> = (0..vs.len() as u32).collect();
+        let (addr, tree) = organize(&vs, &ids, DEPTH, &self.group_tree, &last);
+        let changed = if last.is_empty() {
+            addr.len()
+        } else {
+            addr.iter().zip(&last).filter(|(a, b)| a != b).count()
+        };
+        self.group_tree = tree;
+        changed
+    }
+
+    /// Pushes a unit into a window over words; with groups, the concept of the group follows.
+    fn push_window(&self, window: &mut Words, id: Option<u32>, unit: &str) {
+        let word = is_word_unit(unit);
+        let v = if window.concepts && word {
             u32::from(self.concepts.get(unit))
         } else {
             id.unwrap_or(u32::MAX)
+        };
+        window.push(v, word);
+        if word && window.concepts && !self.group_tree.is_empty() {
+            window.group = (window.last.len() >= GROUP_WORDS).then(|| {
+                let c: Vec<u16> = window.last[window.last.len() - GROUP_WORDS..]
+                    .iter()
+                    .map(|&x| u16::try_from(x).unwrap_or(crate::concepts::NONE))
+                    .collect();
+                self.group_tree.locate(&self.group_vector(&c), 2)
+            });
         }
+    }
+
+    /// The concepts of the words ([`Mind::set_concepts`]).
+    pub fn concepts(&self) -> &crate::concepts::Lexicon {
+        &self.concepts
     }
 
     /// Whether the attention window over words is on ([`Mind::set_words`]).
@@ -646,7 +752,7 @@ impl Mind {
                     history.remove(0);
                 }
                 if self.words {
-                    window.push(self.window_id(id, unit), is_word_unit(unit));
+                    self.push_window(&mut window, id, unit);
                 }
                 continue;
             }
@@ -743,7 +849,7 @@ impl Mind {
                 history.remove(0);
             }
             if self.words {
-                window.push(self.window_id(id, unit), is_word_unit(unit));
+                self.push_window(&mut window, id, unit);
             }
         }
         r
@@ -1018,8 +1124,9 @@ impl Mind {
             self.history.remove(0);
         }
         if self.words {
-            let w = self.window_id(Some(id), unit);
-            self.window.push(w, is_word_unit(unit));
+            let mut w = std::mem::take(&mut self.window);
+            self.push_window(&mut w, Some(id), unit);
+            self.window = w;
         }
     }
 
@@ -1268,8 +1375,9 @@ impl Mind {
                 self.history.remove(0);
             }
             if self.words {
-                let w = self.window_id(Some(id), unit);
-                self.window.push(w, is_word_unit(unit));
+                let mut w = std::mem::take(&mut self.window);
+                self.push_window(&mut w, Some(id), unit);
+                self.window = w;
             }
             if obs.len() >= 1 << 22 {
                 flush(self, &mut obs);
@@ -1989,6 +2097,14 @@ mod tests {
             arenas_but(&b, &["see", "state", "mixer"])
         );
         assert_eq!(a.window, b.window);
+        // The window holds the concept of the last word, not its id.
+        let last = words.last().map(|w| w.0.as_str());
+        let tail_word = text
+            .split(|c: char| !c.is_alphanumeric())
+            .rfind(|w| !w.is_empty())
+            .unwrap();
+        assert_eq!(Some(tail_word), last);
+        assert_eq!(a.window.last.last(), Some(&u32::from(map.get(tail_word))));
         // Two windows whose last words differ only in the third digit of their concept: the
         // contexts at 3 digits differ, the context of 3 words at 2 digits is the same.
         let mut x = Words {
@@ -2010,6 +2126,53 @@ mod tests {
         c.set_mixer(true);
         c.read(&text);
         assert!(a.contexts.occupied() > c.contexts.occupied());
+    }
+
+    /// The concepts of the groups (plan P1, round 6): encoder and decoder agree, bulk learning
+    /// and reading put the same contexts in the table, and the window gives a group.
+    #[test]
+    fn the_groups_code_and_learn_alike() {
+        let text = format!("{TEXT} {TEXT}, e poi ancora: {TEXT}");
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut units: Vec<&str> = words.clone();
+        units.sort_unstable();
+        units.dedup();
+        let space = crate::space::Space::genesis();
+        let sigs: Vec<crate::word::Block> = units
+            .iter()
+            .map(|u| crate::signature::index(&space, u))
+            .collect();
+        let members: Vec<u32> = (0..units.len() as u32).collect();
+        let windows: Vec<Vec<&str>> = words.windows(GROUP_WORDS).map(|w| w.to_vec()).collect();
+        let on = |m: &mut Mind| {
+            m.set_mixer(true);
+            m.organize_concepts(&sigs, &units, &members, true);
+            assert!(m.organize_groups(&windows) > 0);
+        };
+        let mut e = Mind::new();
+        on(&mut e);
+        let (bytes, _) = e.encode(&text);
+        let mut d = Mind::new();
+        on(&mut d);
+        assert_eq!(d.decode(&bytes).unwrap(), text);
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        on(&mut a);
+        on(&mut b);
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert_eq!(
+            arenas_but(&a, &["see", "state", "mixer"]),
+            arenas_but(&b, &["see", "state", "mixer"])
+        );
+        assert_eq!(a.window, b.window);
+        assert!(a.window.group.is_some());
+        // Reorganized from itself: few groups move.
+        let moved = a.organize_groups(&windows);
+        assert!(moved * 4 <= windows.len(), "{moved} of {}", windows.len());
     }
 
     /// The arenas of a mind, without those named.

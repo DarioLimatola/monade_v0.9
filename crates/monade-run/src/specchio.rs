@@ -315,6 +315,8 @@ impl Specchio {
                 concept_words: bench::CONCEPT_WORDS,
                 concept_bytes: bench::CONCEPT_BYTES,
                 concept_reorganize: false,
+                groups: false,
+                per_work: None,
                 tune: 0,
                 save: None,
                 census: false,

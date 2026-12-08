@@ -49,8 +49,9 @@ use std::io::{self, Read, Write};
 /// Orders 0 (the dictionary) to 8.
 pub const ORDERS: usize = MAX_ORDER + 1;
 /// Contexts of the last 2, 3 and 4 words (0.9.12, the attention window over words,
-/// [`crate::mind::Mind::set_words`]): more inputs of the same decisions, after the orders.
-pub const WORD_ORDERS: usize = 3;
+/// [`crate::mind::Mind::set_words`]), then the concept of the group of the last 8 words
+/// ([`crate::mind::Mind::organize_groups`]): more inputs of the same decisions, after the orders.
+pub const WORD_ORDERS: usize = 4;
 /// The contexts that give inputs: the orders 0 … 8, then the word contexts.
 pub const SLOTS: usize = ORDERS + WORD_ORDERS;
 /// Inputs given by the planes above the units (none yet: the hook of grammar rule 7).
@@ -78,7 +79,7 @@ const MAP_FLAG: usize = SLOTS * 2 * 256;
 /// The bits of a tag.
 const TAG_BITS: usize = 64;
 /// Version of the saved arena.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// Squash: the logistic of `d / 256`, as a 12-bit probability (`1 … 4095`, table and
 /// interpolation, integers only).

@@ -276,6 +276,10 @@ pub struct Settings {
     pub concept_bytes: u64,
     /// Reorganize the concepts at every sleep, the signatures learning on every training work.
     pub concept_reorganize: bool,
+    /// The concepts of the groups of the last 8 words too (plan P1, round 6; with concepts).
+    pub groups: bool,
+    /// Write the frozen-global cost of every held-out work to this file (for `compare`).
+    pub per_work: Option<PathBuf>,
     /// The mixer in training (0.9.12): before each training work is learned in bulk, the mixer
     /// learns on its first so many bytes, coded by the mind as it is (frozen, as a held-out
     /// work is measured); 0: off (bulk learning alone does not teach the mixer).
@@ -478,11 +482,15 @@ fn peak_rss_mb() -> Option<u64> {
     Some(kb >> 10)
 }
 
-/// The frozen-global measure: every text measured by the same mind, untouched (each starts
-/// from the state of `mind`); the sum does not depend on the order of the texts.
-pub fn frozen_global(mind: &Mind, texts: &[&str]) -> Reading {
-    texts.iter().fold(Reading::default(), |mut sum, t| {
-        let r = mind.measure_frozen(t);
+/// The frozen-global measure, work by work: every text measured by the same mind, untouched
+/// (each starts from the state of `mind`).
+pub fn frozen_works(mind: &Mind, texts: &[&str]) -> Vec<Reading> {
+    texts.iter().map(|t| mind.measure_frozen(t)).collect()
+}
+
+/// The sum of readings.
+fn sum(rs: &[Reading]) -> Reading {
+    rs.iter().fold(Reading::default(), |mut sum, r| {
         sum.chars += r.chars;
         sum.units += r.units;
         sum.novel += r.novel;
@@ -490,6 +498,13 @@ pub fn frozen_global(mind: &Mind, texts: &[&str]) -> Reading {
         sum.cost_q16 += r.cost_q16;
         sum
     })
+}
+
+/// The frozen-global measure: every text measured by the same mind, untouched (each starts
+/// from the state of `mind`); the sum does not depend on the order of the texts.
+#[cfg(test)]
+pub fn frozen_global(mind: &Mind, texts: &[&str]) -> Reading {
+    sum(&frozen_works(mind, texts))
 }
 
 fn milli(bits_x1000: u128, chars: u64) -> u64 {
@@ -592,7 +607,14 @@ struct ConceptRun {
     mode: Concepts,
     /// Training works read before the training (their signatures are learned).
     works_read: usize,
+    /// Concepts of the groups of words too ([`Settings::groups`]).
+    groups: bool,
+    /// Sample groups of words (ids of the learner), the most recent kept.
+    windows: std::collections::VecDeque<Vec<u32>>,
 }
+
+/// The sample groups kept to organize the concepts of the groups.
+const GROUP_SAMPLES: usize = 30_000;
 
 impl ConceptRun {
     /// Signatures learned (window 4, positions, centred, the `top` most frequent units) on the
@@ -602,6 +624,7 @@ impl ConceptRun {
         mode: Concepts,
         top: usize,
         bytes: u64,
+        groups: bool,
         mind: &mut Mind,
     ) -> std::io::Result<(ConceptRun, String)> {
         use monade_core::signature::{is_word, Counts, Dictionary, Learner};
@@ -623,27 +646,29 @@ impl ConceptRun {
             counts.add_text(&text, st.keep);
             used.push(w);
         }
-        let mut learner = Learner::new(
+        let learner = Learner::new(
             Dictionary::top(&counts, st.top),
             &monade_core::space::Space::genesis(),
             st,
         )
         .map_err(|e| std::io::Error::other(e.to_string()))?;
         drop(counts);
-        for item in prefetch(&used) {
-            let (_, text, _) = item?;
-            learner.learn(&text);
-        }
         let dict = learner.dictionary();
         let members: Vec<u32> = (0..dict.len() as u32)
             .filter(|&i| is_word(dict.unit(i)))
             .collect();
-        let run = ConceptRun {
+        let mut run = ConceptRun {
             learner,
             members,
             mode,
             works_read: used.len(),
+            groups,
+            windows: std::collections::VecDeque::new(),
         };
+        for item in prefetch(&used) {
+            let (_, text, _) = item?;
+            run.learn(&text);
+        }
         run.apply(mind);
         let line = format!(
             "{} ({} words, 512 concepts, signatures of the first {} MB of training, {} ms)",
@@ -659,8 +684,39 @@ impl ConceptRun {
         Ok((run, line))
     }
 
+    /// Learns the signatures of a text; with groups, keeps sample groups of 8 words (every
+    /// 7th position of the runs of words; signs skipped, other units break a run).
+    fn learn(&mut self, text: &str) {
+        use monade_core::signature::is_word;
+        self.learner.learn(text);
+        if !self.groups {
+            return;
+        }
+        let dict = self.learner.dictionary();
+        let keep = self.learner.settings().keep;
+        let mut run: Vec<u32> = Vec::new();
+        for (k, id) in dict.stream(text, keep).into_iter().enumerate() {
+            match id {
+                Some(i) if is_word(dict.unit(i)) => {
+                    run.push(i);
+                    if run.len() > 8 {
+                        run.remove(0);
+                    }
+                    if run.len() == 8 && k % 7 == 0 {
+                        self.windows.push_back(run.clone());
+                        if self.windows.len() > GROUP_SAMPLES {
+                            self.windows.pop_front();
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => run.clear(),
+            }
+        }
+    }
+
     /// Organizes the concepts of `mind` from the signatures as they are now (the control:
-    /// permuted). Returns how many words changed concept.
+    /// permuted), then the concepts of the groups. Returns how many words changed concept.
     fn apply(&self, mind: &mut Mind) -> usize {
         let mut sigs = self.learner.signatures();
         if self.mode == Concepts::Control {
@@ -671,7 +727,17 @@ impl ConceptRun {
         }
         let dict = self.learner.dictionary();
         let units: Vec<&str> = (0..dict.len() as u32).map(|i| dict.unit(i)).collect();
-        mind.organize_concepts(&sigs, &units, &self.members, self.mode != Concepts::Exact)
+        let changed =
+            mind.organize_concepts(&sigs, &units, &self.members, self.mode != Concepts::Exact);
+        if self.groups {
+            let windows: Vec<Vec<&str>> = self
+                .windows
+                .iter()
+                .map(|w| w.iter().map(|&i| units[i as usize]).collect())
+                .collect();
+            mind.organize_groups(&windows);
+        }
+        changed
     }
 }
 
@@ -713,6 +779,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 mode,
                 s.concept_words,
                 s.concept_bytes,
+                s.groups,
                 &mut mind,
             )?)
         }
@@ -765,7 +832,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         let r = mind.learn_bulk(&text);
         if let Some((run, _)) = &mut concepts {
             if s.concept_reorganize && n_train as usize >= run.works_read {
-                run.learner.learn(&text);
+                run.learn(&text);
             }
         }
         n_train += 1;
@@ -831,6 +898,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     let mut print = blake3::Hasher::new();
     let mut held_text = String::new();
     let mut bounds = vec![0usize];
+    let mut held_ids: Vec<String> = Vec::new();
     let mut held_replaced = 0u64;
     for w in held_works {
         if held_text.len() as u64 >= s.held {
@@ -842,6 +910,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         print.update(blake3::hash(text.as_bytes()).as_bytes());
         held_text.push_str(&text);
         bounds.push(held_text.len());
+        held_ids.push(w.id.clone());
     }
     let texts: Vec<&str> = bounds.windows(2).map(|b| &held_text[b[0]..b[1]]).collect();
     let n_eval = texts.len();
@@ -849,7 +918,20 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     // Frozen-global first, by the trained mind untouched; then prequential, learning.
     eprintln!("bench: held-out measure start (frozen-global)");
     let start = Instant::now();
-    let frozen = frozen_global(&mind, &texts);
+    let readings = frozen_works(&mind, &texts);
+    let frozen = sum(&readings);
+    let per_work: Vec<crate::stats::Work> = readings
+        .iter()
+        .zip(&held_ids)
+        .map(|(r, id)| crate::stats::Work {
+            id: id.clone(),
+            chars: r.chars,
+            cost_q16: r.cost_q16,
+        })
+        .collect();
+    if let Some(path) = &s.per_work {
+        std::fs::write(path, crate::stats::per_work_text(&per_work))?;
+    }
     let frozen_ms = start.elapsed().as_millis();
     eprintln!("bench: frozen-global complete in {frozen_ms} ms; prequential start");
     let start = Instant::now();
@@ -968,6 +1050,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     );
     if let Some((_, line)) = &concepts {
         let _ = writeln!(out, "concepts    {line}");
+        if s.groups {
+            let _ = writeln!(
+                out,
+                "concepts    groups: the concept of the group of the last 8 words (2 digits), organized on {} sample groups",
+                concepts.as_ref().map_or(0, |(r, _)| r.windows.len())
+            );
+        }
         if s.concept_reorganize {
             let _ = writeln!(
                 out,
@@ -1007,6 +1096,16 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         "monade frozen-global",
         fmt_milli(frozen.milli_bpc()),
         "  (the trained mind, untouched: every work measured alone, learning nothing)",
+    );
+    let (lo, hi) = crate::stats::interval(&per_work);
+    row(
+        "  95 % interval",
+        format!(
+            "{} … {}",
+            crate::stats::fmt_micro(lo),
+            crate::stats::fmt_micro(hi)
+        ),
+        "  (frozen-global, bootstrap over the held-out works; compare two runs with `compare`)",
     );
     row(
         "monade prequential",
@@ -1190,6 +1289,8 @@ mod tests {
             concept_words: CONCEPT_WORDS,
             concept_bytes: CONCEPT_BYTES,
             concept_reorganize: false,
+            groups: false,
+            per_work: None,
             tune: 0,
             save: None,
             census: false,
@@ -1250,6 +1351,8 @@ mod tests {
             concept_words: CONCEPT_WORDS,
             concept_bytes: CONCEPT_BYTES,
             concept_reorganize: false,
+            groups: false,
+            per_work: None,
             tune: 0,
             save: Some(saved.clone()),
             census: true,
@@ -1327,6 +1430,8 @@ mod tests {
             concept_words: CONCEPT_WORDS,
             concept_bytes: CONCEPT_BYTES,
             concept_reorganize: false,
+            groups: false,
+            per_work: None,
             tune: 0,
             save: None,
             census: false,
@@ -1412,6 +1517,8 @@ mod tests {
             concept_words: CONCEPT_WORDS,
             concept_bytes: CONCEPT_BYTES,
             concept_reorganize: false,
+            groups: false,
+            per_work: None,
             tune: 0,
             save: None,
             census: false,

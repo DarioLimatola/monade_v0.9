@@ -49,6 +49,19 @@
   every sleep with `--concept-reorganize yes` (signatures learned before training on
   `--concept-mb MB`, then on every training work). The bench turns the concepts on by
   default (`--concepts no` for the old predictor).
+- **Concepts of higher order (groups):** `monade-run words --groups yes` measures the group of
+  the last 8 words (majority of the centres of their concepts, bag or ordered) organized by
+  8 with the same function (`concepts::Tree::locate`, `centre`). `Mind::organize_groups`:
+  the mind organizes (and reorganizes, from its last tree) the concepts of the groups; the
+  window gives the mixer a 4th context, the concept of the group of the last 8 words
+  (2 digits) with the tail (`mixer::WORD_ORDERS` 4, arena `mixer` version 3). Bench
+  `--groups yes|no`, on by default (with concepts; reorganized with them at every sleep).
+- **How sure a bench number is (`stats.rs`):** the bench prints the 95 % interval of the
+  frozen-global bits per character (bootstrap over the held-out works, 2000 rounds, fixed
+  seed) and, with `--per-work FILE`, writes the cost of every work; `monade-run compare A B`
+  gives B minus A on the works in common with its 95 % paired interval and the verdict
+  (better, worse, not distinguishable). The vector of a group uses a table of the centres of
+  the concepts (same numbers, faster).
 
 ## 0.9.11 — unreleased (memory plan, clean save)
 
