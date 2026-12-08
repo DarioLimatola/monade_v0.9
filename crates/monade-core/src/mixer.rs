@@ -67,8 +67,13 @@ pub const SLOTS_MAX: usize = SLOTS + LOGOS_SLOTS;
 pub const PLANE_SLOTS: usize = 8;
 /// Inputs of one decision with two levels: two planes of 8 slots, two inputs each, a bias.
 pub const INPUTS2: usize = 2 * 2 * PLANE_SLOTS + 1;
+/// Every context slot of a chain with three levels: those of two levels, then the plane of
+/// concepts ([`PLANE_SLOTS`] slots: language, classes of concepts, groups of groups).
+pub const SLOTS3: usize = SLOTS_MAX + PLANE_SLOTS;
+/// Inputs of one decision with three levels: three planes of 8 slots, two inputs each, a bias.
+pub const INPUTS3: usize = 2 * 3 * PLANE_SLOTS + 1;
 /// The longest input vector.
-const INPUTS_MAX: usize = if INPUTS2 > INPUTS { INPUTS2 } else { INPUTS };
+const INPUTS_MAX: usize = INPUTS3;
 /// Mixers of the first level with two levels: top order × decision, top order × bucket,
 /// top word slot × decision, selector (first digit of the concept of the last word) × decision.
 pub const FIRST: usize = 4;
@@ -101,6 +106,8 @@ const TAG_BITS: usize = 64;
 const VERSION: u32 = 3;
 /// Version of the saved arena with two levels.
 const VERSION2: u32 = 4;
+/// Version of the saved arena with three levels.
+const VERSION3: u32 = 5;
 
 /// The levels of the neural part of the mixer (0.9.13).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +119,10 @@ pub enum Levels {
     /// with different selectors, all on every input; a final mixer that learns to join them
     /// (grammar rule 7: the plane of words predicts the same decision as the plane of units).
     Two,
+    /// Three levels (0.9.13): the planes of units and of words, and the plane of concepts (the
+    /// language of the last words, classes of concepts, the group before the group); the
+    /// selector of the fourth mixer is the language. The same function on every plane.
+    Three,
 }
 
 impl Levels {
@@ -120,6 +131,7 @@ impl Levels {
         match self {
             Levels::One => SLOTS,
             Levels::Two => SLOTS_MAX,
+            Levels::Three => SLOTS3,
         }
     }
     /// The inputs of one decision.
@@ -127,14 +139,17 @@ impl Levels {
         match self {
             Levels::One => INPUTS,
             Levels::Two => INPUTS2,
+            Levels::Three => INPUTS3,
         }
     }
     /// The input slot of context slot `o`.
     const fn input(self, o: usize) -> usize {
         match self {
             Levels::One => o,
-            Levels::Two => {
-                if o < ORDERS {
+            Levels::Two | Levels::Three => {
+                if o >= SLOTS_MAX {
+                    2 * PLANE_SLOTS + o - SLOTS_MAX
+                } else if o < ORDERS {
                     if o < PLANE_SLOTS {
                         o
                     } else {
@@ -368,7 +383,7 @@ impl Weights {
     }
     /// The weighted sum of the inputs (only the two of every slot in `mask`, the planes and
     /// the bias can be non-zero), Q8.
-    fn dot(&self, set: usize, x: &[i16; INPUTS_MAX], mask: u16) -> i32 {
+    fn dot(&self, set: usize, x: &[i16; INPUTS_MAX], mask: u32) -> i32 {
         let n = self.n;
         let w = &self.w[set * n..(set + 1) * n];
         let mut s = 0i64;
@@ -384,7 +399,7 @@ impl Weights {
         (s >> 16).clamp(-2047, 2047) as i32
     }
     /// One step of gradient: a zero input changes nothing, so only those of `mask` move.
-    fn update(&mut self, set: usize, x: &[i16; INPUTS_MAX], mask: u16, err: i32) {
+    fn update(&mut self, set: usize, x: &[i16; INPUTS_MAX], mask: u32, err: i32) {
         let e = err * self.lr;
         let n = self.n;
         let w = &mut self.w[set * n..(set + 1) * n];
@@ -583,8 +598,8 @@ pub(crate) struct Decision {
     flag: bool,
     y: u8,
     x: [i16; INPUTS_MAX],
-    mask: u16,
-    cells: [u32; SLOTS_MAX],
+    mask: u32,
+    cells: [u32; SLOTS3],
     /// The weight sets of the first level (two levels: [`FIRST`] of them; one level: 2).
     s: [u16; FIRST],
     /// Their outputs (stretched, Q8).
@@ -680,7 +695,7 @@ impl Mixer {
         }
         let mut flag = Map(vec![0; map_flag]);
         (0..map_flag).for_each(|cell| flag.set(cell, 400));
-        let two = levels == Levels::Two;
+        let two = levels != Levels::One;
         let sized = |sets: usize, lr: i32| Weights::sized(if two { sets } else { 0 }, n, from, lr);
         Mixer {
             levels,
@@ -791,8 +806,8 @@ impl Mixer {
         trace: &mut Vec<Decision>,
     ) -> Option<u32> {
         let rows = self.levels.slots();
-        let mut branch: [Option<Branch>; SLOTS_MAX] = [None; SLOTS_MAX];
-        let mut keys = [None; SLOTS_MAX];
+        let mut branch: [Option<Branch>; SLOTS3] = [None; SLOTS3];
+        let mut keys = [None; SLOTS3];
         let mut sel = SELS - 1;
         for &(order, key) in chain {
             if order == SELECTOR {
@@ -816,7 +831,7 @@ impl Mixer {
                 }
             }
         }
-        if self.levels == Levels::Two && branch[ORDERS - 1].is_some() {
+        if self.levels != Levels::One && branch[ORDERS - 1].is_some() {
             // One input slot for orders 7 and 8: the longer one present.
             branch[ORDERS - 2] = None;
         }
@@ -836,7 +851,7 @@ impl Mixer {
     }
 
     /// The top word slot present (0: none, 1 … 8).
-    fn wtop(branch: &[Option<Branch>; SLOTS_MAX]) -> usize {
+    fn wtop(branch: &[Option<Branch>; SLOTS3]) -> usize {
         (ORDERS..SLOTS_MAX)
             .rev()
             .find(|&o| branch[o].is_some())
@@ -846,7 +861,7 @@ impl Mixer {
     /// The flag: a new unit (1) or a known one (0).
     fn flag_bit(
         &self,
-        branch: &[Option<Branch>; SLOTS_MAX],
+        branch: &[Option<Branch>; SLOTS3],
         root: Node,
         novel: bool,
         io: &mut Io<'_, '_>,
@@ -854,8 +869,8 @@ impl Mixer {
     ) -> u8 {
         let lv = self.levels;
         let mut x = [0i16; INPUTS_MAX];
-        let mut cells = [NONE; SLOTS_MAX];
-        let mut mask = 0u16;
+        let mut cells = [NONE; SLOTS3];
+        let mut mask = 0u32;
         let pn = usize::from(self.prev_novel);
         let mut top = 0;
         for (o, b) in branch.iter().enumerate().take(lv.slots()) {
@@ -883,7 +898,7 @@ impl Mixer {
         let mut s = [set as u16, 0, 0, 0];
         let mut d = [d1, 0, 0, 0];
         let (mut sf, mut df) = (0, d1);
-        if lv == Levels::Two {
+        if lv != Levels::One {
             s[1] = (Mixer::wtop(branch) * 2 + pn) as u16;
             d[1] = self.wf2.dot(usize::from(s[1]), &x, mask);
             sf = pn as u16;
@@ -913,7 +928,7 @@ impl Mixer {
         &self,
         trie: &Trie,
         table: &Table,
-        branch: &mut [Option<Branch>; SLOTS_MAX],
+        branch: &mut [Option<Branch>; SLOTS3],
         g: u64,
         sel: usize,
         io: &mut Io<'_, '_>,
@@ -935,7 +950,7 @@ impl Mixer {
             let y = if e0 || e1 {
                 u8::from(e0)
             } else {
-                let mut counts = [(0u64, 0u64, false); SLOTS_MAX];
+                let mut counts = [(0u64, 0u64, false); SLOTS3];
                 counts[0] = (c0.count, c1.count, false);
                 let mut top = 0;
                 for (o, slot) in branch.iter_mut().enumerate().skip(1) {
@@ -977,8 +992,8 @@ impl Mixer {
     #[allow(clippy::too_many_arguments)]
     fn decision(
         &self,
-        counts: &[(u64, u64, bool); SLOTS_MAX],
-        branch: &[Option<Branch>; SLOTS_MAX],
+        counts: &[(u64, u64, bool); SLOTS3],
+        branch: &[Option<Branch>; SLOTS3],
         top: usize,
         k: usize,
         sel: usize,
@@ -988,8 +1003,8 @@ impl Mixer {
     ) -> i32 {
         let lv = self.levels;
         let mut x = [0i16; INPUTS_MAX];
-        let mut cells = [NONE; SLOTS_MAX];
-        let mut mask = 0u16;
+        let mut cells = [NONE; SLOTS3];
+        let mut mask = 0u32;
         let kc = k.min(CLASSES - 1);
         for o in 0..lv.slots() {
             if o > 0 && branch[o].is_none() {
@@ -1016,7 +1031,7 @@ impl Mixer {
         let mut d = [d1, d2, 0, 0];
         let (sf, df) = match lv {
             Levels::One => (0, (d1 + d2) / 2),
-            Levels::Two => {
+            Levels::Two | Levels::Three => {
                 let wtop = Mixer::wtop(branch);
                 s[2] = (wtop * 8 + k.min(7)) as u16;
                 s[3] = (sel * 8 + k.min(7)) as u16;
@@ -1054,7 +1069,7 @@ impl Mixer {
     /// Learns from the decisions of one unit (`novel`: it was new). Every mixer learns from its
     /// own error, in a fixed order: the first level, then the final mixer, then the maps.
     pub(crate) fn learn(&mut self, trace: &[Decision], novel: bool) {
-        let two = self.levels == Levels::Two;
+        let two = self.levels != Levels::One;
         for d in trace {
             let y12 = i32::from(d.y) << 12;
             let err = |s: i32| y12 - sq(s);
@@ -1112,6 +1127,7 @@ impl Mixer {
         let v = match self.levels {
             Levels::One => VERSION,
             Levels::Two => VERSION2,
+            Levels::Three => VERSION3,
         };
         for n in [v, self.levels.inputs() as u32, u32::from(self.prev_novel)] {
             w.write_all(&n.to_le_bytes())?;
@@ -1139,7 +1155,7 @@ impl Mixer {
         let rows = levels.slots();
         let n = levels.inputs();
         let mut weights = (SETS1 + SETS2 + SETS_FLAG) * n;
-        if let Levels::Two = levels {
+        if !matches!(levels, Levels::One) {
             weights +=
                 (SETS3 + SETS4 + SETS_FLAG2) * n + SETS_FINAL * (FIRST + 1) + SETS_FINAL_FLAG * 3;
         }
@@ -1157,6 +1173,7 @@ impl Mixer {
         let levels = match v {
             VERSION => Levels::One,
             VERSION2 => Levels::Two,
+            VERSION3 => Levels::Three,
             _ => return None,
         };
         if inputs != levels.inputs() as u32 || pn > 1 {

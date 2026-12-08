@@ -32,6 +32,16 @@
   again at every sleep (`--sleep-every`): the programs in the slots compete with every
   candidate; a slot that changes program starts again in the mixer (`Mixer::reset_slot`). The
   bench defaults to two levels with Logos (`--levels 1` or `--logos no` to turn them off).
+- **The gate of Logos is calibrated:** the base is an adaptive mixture of the frequency of the
+  words and of their contexts, and a program joins it in an adaptive mixture that starts at
+  1/16: a coarse context no longer gains by smoothing a base that trusts sparse contexts (the
+  control accepted 4 programs on Dario's corpus; now 0).
+- **Three levels (`--levels 3`, the bench default):** a third plane of 8 slots, the concepts:
+  the language of the last 8 words (the first digit of their concepts most frequent), the
+  language with the classes of the last 2 words, the classes of the last 4 words, their
+  concepts at 2 digits, the group with the group 8 words before, the group before with the
+  concept of the last word; 2 slots left for Logos. The 4th mixer is chosen by the language.
+  Arena `mixer` version 5.
 
 ## 0.9.12 — unreleased (neural plan, first steps C and A; experimental)
 

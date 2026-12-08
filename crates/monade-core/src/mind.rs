@@ -302,6 +302,8 @@ struct Words {
     group: Option<u16>,
     /// The ids of the last words, beside their concepts (0.9.13, read by Logos).
     ids: Vec<u32>,
+    /// The groups of the last 9 words (0.9.13, three levels: the group before the group).
+    groups: Vec<Option<u16>>,
 }
 
 /// The words kept by the window: the longest word context.
@@ -349,6 +351,93 @@ impl Words {
             w.len = p as u8 + 1;
         }
         w
+    }
+
+    /// The language of the last words (0.9.13, three levels): the first digit of their
+    /// concepts most frequent among the last 8 words (ties: the one of the most recent word);
+    /// 8 without concepts.
+    fn language(&self) -> u64 {
+        if !self.concepts {
+            return 8;
+        }
+        let mut n = [0u8; 8];
+        let mut order = Vec::with_capacity(8);
+        for &a in self.last.iter().rev().skip(self.lag).take(8) {
+            if let Ok(a) = u16::try_from(a) {
+                if a != crate::concepts::NONE {
+                    let d = usize::from(crate::concepts::prefix(a, 1));
+                    n[d] += 1;
+                    order.push(d);
+                }
+            }
+        }
+        let best = n.iter().copied().max().unwrap_or(0);
+        order
+            .into_iter()
+            .find(|&d| n[d] == best)
+            .map_or(8, |d| d as u64)
+    }
+
+    /// The contexts of the plane of concepts (0.9.13, three levels), as orders
+    /// `SLOTS_MAX …` of the mixer: the language; the language with the classes (1 digit) of
+    /// the last 2 words; the classes of the last 4 words; the concepts (2 digits) of the last 4
+    /// words; the group with the group before it (8 words back); the group before with the
+    /// concept of the last word. Only with concepts; the last 2 slots are left to Logos.
+    fn concept_keys(&self) -> Vec<(i8, u64)> {
+        if !self.concepts {
+            return Vec::new();
+        }
+        let t = unit_vector(self.tail).rotate_left(29);
+        let words: Vec<u16> = self
+            .last
+            .iter()
+            .rev()
+            .skip(self.lag)
+            .map(|&a| u16::try_from(a).unwrap_or(crate::concepts::NONE))
+            .collect();
+        let lang = self.language();
+        let lv = unit_vector(lang as u32 | 0x2000_0000).rotate_left(41);
+        let classes = |n: usize, digits: u32| -> Option<u64> {
+            (words.len() >= n).then(|| {
+                words.iter().take(n).enumerate().fold(0u64, |acc, (i, &a)| {
+                    let v = u32::from(crate::concepts::prefix(a, digits)) | 0x8000_0000;
+                    acc ^ unit_vector(v).rotate_left((11 * i + 5) as u32)
+                })
+            })
+        };
+        let g = |back: usize| -> Option<u16> {
+            let n = self.groups.len();
+            if n > back {
+                self.groups[n - 1 - back]
+            } else {
+                None
+            }
+        };
+        let gv = |x: u16| unit_vector(u32::from(x) | 0x4000_0000);
+        let base = crate::mixer::SLOTS_MAX;
+        let mut out = Vec::with_capacity(6);
+        let mut put = |j: usize, acc: Option<u64>| {
+            if let Some(acc) = acc {
+                let salt = (0x3c00 + j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                out.push(((base + j) as i8, mix64(acc ^ salt)));
+            }
+        };
+        put(0, (lang < 8).then_some(t ^ lv));
+        put(1, classes(2, 1).filter(|_| lang < 8).map(|c| c ^ lv));
+        put(2, classes(4, 1).map(|c| c ^ t));
+        put(3, classes(4, 2));
+        put(
+            4,
+            g(0).zip(g(GROUP_WORDS))
+                .map(|(a, b)| gv(a) ^ gv(b).rotate_left(17)),
+        );
+        put(
+            5,
+            g(GROUP_WORDS)
+                .zip(words.first())
+                .map(|(b, &a)| gv(b).rotate_left(17) ^ unit_vector(u32::from(a) | 0x8000_0000)),
+        );
+        out
     }
 
     /// The selector of the mixers with two levels: the first digit of the concept of the last
@@ -686,6 +775,10 @@ impl Mind {
                     .collect();
                 self.group_tree.locate(&self.group_vector(&c), 2)
             });
+            window.groups.push(window.group);
+            if window.groups.len() > GROUP_WORDS + 1 {
+                window.groups.remove(0);
+            }
         }
     }
 
@@ -704,9 +797,17 @@ impl Mind {
         let mut chain = self.chain(history);
         if self.mixed && self.words {
             chain.extend(window.keys());
-            if self.mixer.levels() == crate::mixer::Levels::Two {
-                chain.push((crate::mixer::SELECTOR, window.selector()));
-                chain.extend(self.logos_keys(window));
+            match self.mixer.levels() {
+                crate::mixer::Levels::One => {}
+                crate::mixer::Levels::Two => {
+                    chain.push((crate::mixer::SELECTOR, window.selector()));
+                    chain.extend(self.logos_keys(window));
+                }
+                crate::mixer::Levels::Three => {
+                    chain.push((crate::mixer::SELECTOR, window.language()));
+                    chain.extend(self.logos_keys(window));
+                    chain.extend(window.concept_keys());
+                }
             }
         }
         chain
@@ -736,7 +837,7 @@ impl Mind {
 
     /// The keys of the contexts of the programs of Logos on a window (two levels only).
     fn logos_keys(&self, window: &Words) -> Vec<(i8, u64)> {
-        if self.logos.is_empty() || self.mixer.levels() != crate::mixer::Levels::Two {
+        if self.logos.is_empty() || self.mixer.levels() == crate::mixer::Levels::One {
             return Vec::new();
         }
         let w = window.logos_window();
@@ -1579,6 +1680,11 @@ impl Mind {
                 for (_, key) in self.logos_keys(&self.window) {
                     obs.push((key, id, init));
                 }
+                if self.mixer.levels() == crate::mixer::Levels::Three {
+                    for (_, key) in self.window.concept_keys() {
+                        obs.push((key, id, init));
+                    }
+                }
                 if self.logos_keep > 0 && is_word_unit(unit) {
                     if self.logos_buffer.len() >= 2 * self.logos_keep {
                         self.logos_buffer.drain(..self.logos_keep);
@@ -1889,7 +1995,12 @@ impl Mind {
                 self.see = See::from_cells(cells).ok_or_else(bad)?;
             }
             "mixer" => {
-                if size != Mixer::BYTES && size != Mixer::bytes(crate::mixer::Levels::Two) {
+                let known = [
+                    crate::mixer::Levels::One,
+                    crate::mixer::Levels::Two,
+                    crate::mixer::Levels::Three,
+                ];
+                if !known.iter().any(|&l| size == Mixer::bytes(l)) {
                     return Err(bad());
                 }
                 self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
@@ -2438,6 +2549,78 @@ mod tests {
         // Reorganized from itself: few groups move.
         let moved = a.organize_groups(&windows);
         assert!(moved * 4 <= windows.len(), "{moved} of {}", windows.len());
+    }
+
+    /// Three levels (0.9.13): the plane of concepts codes and learns alike in reading and in
+    /// bulk, round-trips, is saved; the language is the majority of the first digits.
+    #[test]
+    fn three_levels_code_and_learn_alike() {
+        use crate::mixer::Levels;
+        let text = format!("{TEXT} {TEXT}, e poi ancora: {TEXT}");
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut units: Vec<&str> = words.clone();
+        units.sort_unstable();
+        units.dedup();
+        let space = crate::space::Space::genesis();
+        let sigs: Vec<crate::word::Block> = units
+            .iter()
+            .map(|u| crate::signature::index(&space, u))
+            .collect();
+        let members: Vec<u32> = (0..units.len() as u32).collect();
+        let windows: Vec<Vec<&str>> = words.windows(GROUP_WORDS).map(|w| w.to_vec()).collect();
+        let on = |m: &mut Mind| {
+            m.set_mixer(true);
+            m.set_levels(Levels::Three);
+            m.organize_concepts(&sigs, &units, &members, true);
+            assert!(m.organize_groups(&windows) > 0);
+        };
+        let mut e = Mind::new();
+        on(&mut e);
+        let (bytes, _) = e.encode(&text);
+        mixer_code_is_complete(&e);
+        let mut d = Mind::new();
+        on(&mut d);
+        assert_eq!(d.decode(&bytes).unwrap(), text);
+        let mut a = Mind::new();
+        let mut b = Mind::new();
+        on(&mut a);
+        on(&mut b);
+        a.read(&text);
+        b.learn_bulk(&text);
+        assert_eq!(
+            arenas_but(&a, &["see", "state", "mixer"]),
+            arenas_but(&b, &["see", "state", "mixer"])
+        );
+        assert_eq!(a.window, b.window);
+        let keys = a.window.concept_keys();
+        assert!(keys.len() >= 4, "{keys:?}");
+        assert!(keys
+            .iter()
+            .all(|&(o, _)| (o as usize) >= crate::mixer::SLOTS_MAX
+                && (o as usize) < crate::mixer::SLOTS3));
+        let saved: Vec<(String, Vec<u8>)> = e
+            .to_arenas()
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), b))
+            .collect();
+        assert_eq!(Mind::from_arenas(&saved).unwrap().levels(), Levels::Three);
+        // The language: the most frequent first digit, ties to the most recent word.
+        let mut w = Words {
+            concepts: true,
+            ..Words::default()
+        };
+        assert_eq!(w.language(), 8);
+        for a in [0o13, 0o23, 0o33, 0o5] {
+            w.push(a, true);
+        }
+        assert_eq!(w.language(), 3);
+        w.push(0o15, true);
+        assert_eq!(w.language(), 3);
+        w.push(0o25, true);
+        assert_eq!(w.language(), 5);
     }
 
     /// The arenas of a mind, without those named.

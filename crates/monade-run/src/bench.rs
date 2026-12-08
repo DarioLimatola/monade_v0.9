@@ -867,9 +867,9 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     if s.mind.is_none() {
         mind.set_levels(s.levels);
     }
-    if s.logos != Logos::No && s.mind.is_none() && mind.levels() != monade_core::mixer::Levels::Two
+    if s.logos != Logos::No && s.mind.is_none() && mind.levels() == monade_core::mixer::Levels::One
     {
-        return Err(std::io::Error::other("--logos needs --levels 2"));
+        return Err(std::io::Error::other("--logos needs --levels 2 or 3"));
     }
     match s.logos {
         Logos::Ordinary => {
@@ -1212,6 +1212,12 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             out,
             "mixer       learns in training: the first {} KB of every training work, coded frozen before the work is learned",
             s.tune >> 10
+        );
+    }
+    if levels == monade_core::mixer::Levels::Three {
+        let _ = writeln!(
+            out,
+            "levels      3: planes of units, of words and of concepts (language of the last 8 words, classes of concepts, the group before the group), 8 slots each; 4 mixers on every input (the 4th chosen by the language), then a final mixer"
         );
     }
     if levels == monade_core::mixer::Levels::Two {

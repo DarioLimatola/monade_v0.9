@@ -12,6 +12,7 @@ mod bench;
 mod check;
 mod learn;
 mod mindstore;
+mod parallel;
 mod ppm;
 mod runs;
 mod specchio;
@@ -40,10 +41,11 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 3|2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run compare A B
+  monade-run parallel [--dir D] [--control yes]
   monade-run words   [--corpus C] [--limit MB] [--top K] [--window N] [--positions yes|no]
                      [--keep all|nospace|words] [--center yes|no] [--near WORDS]
                      [--gold FILE] [--out FILE] [--vsa yes|no] [--predict yes|no]
@@ -395,6 +397,14 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                 0,
             )?;
             words_command(&a)
+        }
+        "parallel" => {
+            a.only(&["dir", "control"], 0)?;
+            let dir = a
+                .flag("dir")
+                .map_or_else(|| PathBuf::from(r"C:\monade-data\tatoeba"), PathBuf::from);
+            let control = yes_no(&a, "control", false)?;
+            parallel::run(&dir, control).map_err(|e| CliError::Store(StoreError::Io(dir, e)))
         }
         "help" | "--help" | "-h" => Ok(USAGE.to_string()),
         other => Err(CliError::Usage(format!("unknown command `{other}`"))),
@@ -853,8 +863,9 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         logos_bytes: number(a, "logos-mb")?.map_or(bench::LOGOS_BYTES, |mb| mb << 20),
         levels: match a.flag("levels") {
             Some("1") => monade_core::mixer::Levels::One,
-            None | Some("2") => monade_core::mixer::Levels::Two,
-            Some(_) => return Err(CliError::Usage("--levels is 1 or 2".into())),
+            Some("2") => monade_core::mixer::Levels::Two,
+            None | Some("3") => monade_core::mixer::Levels::Three,
+            Some(_) => return Err(CliError::Usage("--levels is 1, 2 or 3".into())),
         },
         skip_redundant: match a.flag("redundant") {
             None | Some("keep") => false,
