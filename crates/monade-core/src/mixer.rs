@@ -1192,6 +1192,9 @@ impl Mixer {
     /// Bytes of the arena `mixer` of one level.
     pub const BYTES: u64 = Mixer::bytes(Levels::One);
 
+    /// The newest version of the arena `mixer` (older ones: 1 … this).
+    pub const VERSION_MAX: u32 = VERSION3;
+
     /// Bytes of the arena `mixer` with these levels.
     pub const fn bytes(levels: Levels) -> u64 {
         let rows = levels.slots();

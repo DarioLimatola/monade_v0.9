@@ -293,6 +293,12 @@ pub struct Mind {
     concept_logos: bool,
     /// The last search of the plane of concepts.
     logos_last_concepts: Option<crate::logos::Search>,
+    /// The mixer of the saved mind was of an older version and started again (on load).
+    mixer_restarted: bool,
+    /// Units learned since the mind was made (training: [`Mind::learn_bulk`], reading). Not saved.
+    units_read: u64,
+    /// For every slot of Logos (0 … 15), `units_read` when its program entered. Not saved.
+    logos_born: [u64; 16],
     /// The exchange of the concepts in the sleep (A2; `None`: off). Not saved.
     exchange: Option<crate::exchange::Control>,
     /// The last words read (ids), at most `2 · exchange_keep`, for the exchange. Not saved.
@@ -346,6 +352,16 @@ struct Words {
     ids: Vec<u32>,
     /// The groups of the last 9 words (0.9.13, three levels: the group before the group).
     groups: Vec<Option<u16>>,
+}
+
+/// A replay of the training for the programs of Logos ([`Mind::consolidate`]).
+#[derive(Clone, Debug)]
+pub struct Consolidation {
+    window: Words,
+    /// The units replayed.
+    pub at: u64,
+    /// The observations given to the contexts of the programs.
+    pub observed: u64,
 }
 
 /// The words kept by the window: the longest word context.
@@ -659,6 +675,9 @@ impl Mind {
             logos_last: None,
             concept_logos: false,
             logos_last_concepts: None,
+            mixer_restarted: false,
+            units_read: 0,
+            logos_born: [0; 16],
             exchange: None,
             exchange_words: Vec::new(),
             exchange_keep: 0,
@@ -885,6 +904,12 @@ impl Mind {
         self.mixer.skip_redundant = on;
     }
 
+    /// Whether the mixer of the saved mind was of an older version and started again when the
+    /// mind was loaded (its learned weights lost; the contexts kept).
+    pub fn mixer_restarted(&self) -> bool {
+        self.mixer_restarted
+    }
+
     /// The levels of the neural part of the mixer (0.9.13, [`crate::mixer::Levels`]). A new
     /// mixer: set them before learning. Saved with the mixer (arena `mixer`).
     pub fn set_levels(&mut self, levels: crate::mixer::Levels) {
@@ -930,8 +955,103 @@ impl Mind {
         if programs.iter().any(|p| !ok(p.slot)) {
             return Err(MindError("a Logos slot is not 0 … 3 or 8 … 15".into()));
         }
+        self.mark_born(&programs);
         self.logos = programs;
         Ok(())
+    }
+
+    /// The slots of `next` whose program is new enter now ([`Mind::consolidate`]).
+    fn mark_born(&mut self, next: &[LogosSlot]) {
+        for n in next {
+            let same = self
+                .logos
+                .iter()
+                .any(|l| l.slot == n.slot && l.program == n.program);
+            if !same {
+                self.logos_born[usize::from(n.slot) & 15] = self.units_read;
+            }
+        }
+    }
+
+    /// Units learned since the mind was made (not saved).
+    pub fn units_read(&self) -> u64 {
+        self.units_read
+    }
+
+    /// The units learned before the program of Logos in `slot` entered (its contexts did not
+    /// see them: [`Mind::consolidate`]).
+    pub fn logos_born(&self, slot: u8) -> u64 {
+        self.logos_born[usize::from(slot) & 15]
+    }
+
+    /// A replay of the training for the programs of Logos that entered late
+    /// ([`Mind::consolidate`]): a window over words from the start, at unit 0.
+    pub fn consolidation(&self) -> Consolidation {
+        Consolidation {
+            window: Words {
+                lag: self.window.lag,
+                concepts: self.window.concepts,
+                ..Words::default()
+            },
+            at: 0,
+            observed: 0,
+        }
+    }
+
+    /// The consolidation of Logos (an epoch for the programs only): replays a text the mind
+    /// already learned, in the order it was learned ([`Mind::consolidation`] counts the units
+    /// from the start), and gives the contexts of every program of Logos the units learned
+    /// before it entered its slot: at the end each program has seen all the training, as a
+    /// context written by hand would have. Nothing else moves (the dictionary, the other
+    /// contexts, the history, the mixer). The window is rebuilt with the concepts of today.
+    /// Returns whether units remain to replay.
+    pub fn consolidate(&mut self, c: &mut Consolidation, text: &str) -> bool {
+        let three = self.mixer.levels() == crate::mixer::Levels::Three;
+        let young: Vec<(u64, crate::logos::Verified)> = self
+            .logos
+            .iter()
+            .filter(|l| three || l.slot < CONCEPT_SLOT0)
+            .map(|l| (self.logos_born(l.slot), l.program.clone()))
+            .filter(|(born, _)| *born > c.at)
+            .collect();
+        let end = young.iter().map(|(b, _)| *b).max().unwrap_or(0);
+        if !(self.words && self.mixed) || c.at >= end {
+            return false;
+        }
+        let mut obs: Vec<(u64, u32, Score)> = Vec::with_capacity(1 << 20);
+        let flush = |m: &mut Mind, obs: &mut Vec<(u64, u32, Score)>| {
+            let scars = &m.scars;
+            let none = scars.marked() == 0;
+            m.contexts
+                .observe_all(obs, &|k, u| !none && scars.has(k ^ unit_vector(u)), true);
+            obs.clear();
+        };
+        for unit in units(text) {
+            if c.at >= end {
+                break;
+            }
+            let id = self.units.get(unit);
+            if let Some(id) = id {
+                let w = c.window.logos_window();
+                let init = self.inherited(id);
+                for (born, p) in &young {
+                    if c.at < *born {
+                        if let Some(k) = p.run(&w) {
+                            obs.push((k, id, init));
+                        }
+                    }
+                }
+            }
+            self.push_window(&mut c.window, id, unit);
+            c.at += 1;
+            if obs.len() >= 1 << 22 {
+                c.observed += obs.len() as u64;
+                flush(self, &mut obs);
+            }
+        }
+        c.observed += obs.len() as u64;
+        flush(self, &mut obs);
+        c.at < end
     }
 
     /// Keeps the last `n` positions of the words learned in bulk (window, next word) for
@@ -1139,6 +1259,7 @@ impl Mind {
                 self.mixer.reset_slot(slot_order(l.slot));
             }
         }
+        self.mark_born(&next);
         next.sort_by_key(|l| l.slot);
         self.logos = next;
         self.logos_last = Some(found.clone());
@@ -1656,6 +1777,7 @@ impl Mind {
             self.total += 1;
         }
         self.mixer.observe(id, new, counted);
+        self.units_read += 1;
         // Decision 2C: no penalty on the counts; each context counts its own errors (table).
         let _ = first;
         let init = self.inherited(id);
@@ -1918,6 +2040,7 @@ impl Mind {
                 self.total += 1;
             }
             self.mixer.observe(id, known.is_none(), counted);
+            self.units_read += 1;
             let top = self.history.len().min(MAX_ORDER);
             let init = self.inherited(id);
             for order in (1..=top).rev() {
@@ -2252,10 +2375,24 @@ impl Mind {
                     crate::mixer::Levels::Two,
                     crate::mixer::Levels::Three,
                 ];
-                if !known.iter().any(|&l| size == Mixer::bytes(l)) {
-                    return Err(bad());
+                if known.iter().any(|&l| size == Mixer::bytes(l)) {
+                    self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
+                } else {
+                    // A mixer saved by an older Monade (other inputs, 0.9.8 … 0.9.12): it is
+                    // read through (its pages are checked) and starts again; the rest is kept.
+                    let v = rd.u32().ok_or_else(bad)?;
+                    if !(1..=Mixer::VERSION_MAX).contains(&v) {
+                        return Err(bad());
+                    }
+                    let rest = rd.left;
+                    let read = io::copy(&mut (&mut *rd.r).take(rest), &mut io::sink())
+                        .map_err(|_| bad())?;
+                    if read != rest {
+                        return Err(bad());
+                    }
+                    self.mixer = Mixer::new();
+                    self.mixer_restarted = true;
                 }
-                self.mixer = Mixer::read(rd.r).ok_or_else(bad)?;
                 rd.left = 0;
             }
             "logos" => {
@@ -2870,6 +3007,103 @@ mod tests {
         e.set_logos_sleep(Some(false));
         e.read(&text[..2000]);
         assert_eq!(e.sleep().logos_tried, 0);
+    }
+
+    /// A mixer saved by an older Monade (other inputs) starts again on load; the rest is kept.
+    /// Bytes that are not a mixer are still refused.
+    #[test]
+    fn an_old_mixer_starts_again() {
+        let mut m = Mind::new();
+        m.set_mixer(true);
+        m.read("the cat sat on the mat. the cat sat on the hat. ");
+        let arenas: Vec<(String, Vec<u8>)> = m
+            .to_arenas()
+            .into_iter()
+            .map(|(n, b)| (n.to_string(), b))
+            .collect();
+        let with = |mixer: Vec<u8>| -> Vec<(String, Vec<u8>)> {
+            arenas
+                .iter()
+                .map(|(n, b)| {
+                    (
+                        n.clone(),
+                        if n == "mixer" {
+                            mixer.clone()
+                        } else {
+                            b.clone()
+                        },
+                    )
+                })
+                .collect()
+        };
+        let mut old = Vec::new();
+        for x in [3u32, 11, 0] {
+            old.extend_from_slice(&x.to_le_bytes());
+        }
+        old.extend(std::iter::repeat_n(7u8, 4000));
+        let back = Mind::from_arenas(&with(old)).unwrap();
+        assert!(back.mixer_restarted());
+        assert_eq!(back.units.len(), m.units.len());
+        assert!(!Mind::from_arenas(&arenas).unwrap().mixer_restarted());
+        let mut junk = 99u32.to_le_bytes().to_vec();
+        junk.extend([0u8; 64]);
+        assert!(Mind::from_arenas(&with(junk)).is_err());
+    }
+
+    /// The consolidation of Logos: a program that entered at the end of training, once the
+    /// training is replayed, has in its contexts the links of a program there from the start;
+    /// nothing else moves, and a second replay adds nothing.
+    #[test]
+    fn the_consolidation_gives_late_programs_the_training() {
+        let (text, lex) = class_text(crate::logos::MIN_POSITIONS, false);
+        let p = crate::logos::verify(&crate::logos::words_program(&[0, 1], 2, true, 2)).unwrap();
+        let slot = LogosSlot {
+            slot: 1,
+            program: p,
+            gain_q16: 0,
+        };
+        let make = || {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_levels(crate::mixer::Levels::Two);
+            m.set_concepts(lex.clone());
+            m
+        };
+        // The links of the contexts of the program, over the text, and all the links.
+        let links = |m: &Mind| {
+            let mut c = m.consolidation();
+            let mut v: Vec<(u64, Vec<u32>)> = Vec::new();
+            for unit in units(&text) {
+                if let Some(k) = slot.program.run(&c.window.logos_window()) {
+                    let mut u: Vec<u32> = m.contexts.all_links(k).iter().map(|l| l.0).collect();
+                    u.sort_unstable();
+                    v.push((k, u));
+                }
+                m.push_window(&mut c.window, m.units.get(unit), unit);
+            }
+            (m.contexts.link_count(), v)
+        };
+        let mut a = make();
+        a.set_logos(vec![slot.clone()]).unwrap();
+        a.learn_bulk(&text);
+        let mut b = make();
+        b.learn_bulk(&text);
+        let before = links(&b);
+        b.set_logos(vec![slot.clone()]).unwrap();
+        assert_eq!(b.logos_born(1), b.units_read());
+        let mut c = b.consolidation();
+        assert!(!b.consolidate(&mut c, &text));
+        assert_eq!(c.at, b.units_read());
+        assert!(c.observed > 0);
+        assert_ne!(links(&b), before);
+        assert_eq!(links(&a), links(&b));
+        assert_eq!(a.history, b.history);
+        // Replayed again: nothing (the program has seen it all).
+        let after = links(&b);
+        let mut d = a.consolidation();
+        assert!(!a.consolidate(&mut d, &text));
+        assert_eq!(d.observed, 0);
+        assert_eq!(links(&b), after);
     }
 
     /// The plane of concepts filled by Logos (B3): programs in its slots, the contexts written

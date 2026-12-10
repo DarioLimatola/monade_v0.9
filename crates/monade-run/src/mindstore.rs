@@ -426,6 +426,12 @@ fn load_gen(dir: &Path) -> Result<Mind, MindStoreError> {
         })?;
     }
     learned_of(dir, &entries)?;
+    if mind.mixer_restarted() {
+        eprintln!(
+            "note: the mixer of this mind was saved by an older Monade: it starts again \
+             (the contexts and the dictionary are kept); the next save writes the new one"
+        );
+    }
     Ok(mind)
 }
 

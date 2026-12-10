@@ -313,6 +313,9 @@ pub struct Settings {
     pub logos_sleep: bool,
     /// Logos fills the plane of concepts too (B3, three levels and concepts).
     pub concept_logos: bool,
+    /// After training, the programs of Logos that entered late see the training they missed
+    /// ([`monade_core::mind::Mind::consolidate`]: an epoch for their contexts only).
+    pub consolidate: bool,
 }
 
 /// The words kept for the exchange of the concepts (the last ones read in training).
@@ -1071,6 +1074,21 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
     }
     mind.set_logos_keep(0);
     mind.set_exchange(None, 0);
+    let train_units = mind.units_read();
+    // The consolidation of Logos: the training replayed for the programs that entered late.
+    let mut consolidated = None;
+    if s.consolidate && logos_learns && s.mind.is_none() && !mind.logos().is_empty() {
+        eprintln!("bench: consolidation of Logos");
+        let t = Instant::now();
+        let mut c = mind.consolidation();
+        for item in prefetch(&learned) {
+            let (_, text, _) = item?;
+            if !mind.consolidate(&mut c, &text) {
+                break;
+            }
+        }
+        consolidated = Some((c.at, c.observed, t.elapsed().as_millis()));
+    }
     let evicted = mind.evicted();
     let train_ms = start.elapsed().as_millis();
     eprintln!("bench: training complete in {} ms", train_ms);
@@ -1348,14 +1366,23 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                     c.found.len()
                 );
             }
+            if let Some((at, observed, ms)) = consolidated {
+                let _ = writeln!(
+                    out,
+                    "logos       consolidation: the training replayed for the programs that entered late ({} of {} units, {observed} observations, {ms} ms)",
+                    at,
+                    train_units
+                );
+            }
             for l in mind.logos() {
                 let _ = writeln!(
                     out,
-                    "logos         slot {} · {} · {} bits saved on the second half beyond its cost ({} bits)",
+                    "logos         slot {} · {} · {} bits saved on the second half beyond its cost ({} bits) · entered at {}% of training",
                     l.slot,
                     describe_logos(&l.program),
                     l.gain_q16 >> 16,
-                    l.program.bits()
+                    l.program.bits(),
+                    mind.logos_born(l.slot) * 100 / train_units.max(1)
                 );
             }
         }
@@ -1598,6 +1625,7 @@ mod tests {
             logos_mutate: false,
             logos_sleep: false,
             concept_logos: false,
+            consolidate: false,
             save: None,
             census: false,
         };
@@ -1668,6 +1696,7 @@ mod tests {
             logos_mutate: false,
             logos_sleep: false,
             concept_logos: false,
+            consolidate: false,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1755,6 +1784,7 @@ mod tests {
             logos_mutate: false,
             logos_sleep: false,
             concept_logos: false,
+            consolidate: false,
             save: None,
             census: false,
         };
@@ -1850,6 +1880,7 @@ mod tests {
             logos_mutate: false,
             logos_sleep: false,
             concept_logos: false,
+            consolidate: false,
             save: None,
             census: false,
         };
