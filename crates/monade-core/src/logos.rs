@@ -541,7 +541,8 @@ pub struct Search {
     pub found: Vec<Found>,
     /// Mutants of the programs kept among the programs tried (B1, [`search_with`]).
     pub mutants: usize,
-    /// Candidates left out as copies of a context of the base (with mutation, B3).
+    /// Candidates left out as copies of a context of the base (with mutation, B3), or, in the
+    /// plane of concepts, because they read the identity of a word.
     pub copies: usize,
 }
 
@@ -674,7 +675,7 @@ pub fn concept_candidates() -> Vec<Vec<Instr>> {
 
 /// Searches programs of the plane of concepts (B3): [`search_family`] over
 /// [`concept_candidates`], the programs accepted different in what they read, no copy of a
-/// context of the base, the programs kept favoured (hysteresis).
+/// context of the base and no identity of a word, the programs kept favoured (hysteresis).
 pub fn search_concepts(
     buffer: &[(Window, u32)],
     base: &[Verified],
@@ -692,6 +693,7 @@ pub fn search_concepts(
         mutate,
         &concept_candidates(),
         reads,
+        true,
         true,
     )
 }
@@ -799,7 +801,9 @@ pub fn search_family(
     family: &[Vec<Instr>],
     key: fn(&[Instr]) -> Vec<u8>,
 ) -> Search {
-    search_in(buffer, base, kept, shift, max, mutate, family, key, mutate)
+    search_in(
+        buffer, base, kept, shift, max, mutate, family, key, mutate, false,
+    )
 }
 
 /// A program kept in its slot stays unless a new one gains more by this fraction (1/8):
@@ -820,6 +824,7 @@ fn search_in(
     family: &[Vec<Instr>],
     key: fn(&[Instr]) -> Vec<u8>,
     evolve: bool,
+    concepts_only: bool,
 ) -> Search {
     let n = buffer.len();
     let mut out = Search {
@@ -890,6 +895,18 @@ fn search_in(
         let before = all.len();
         all.retain(|p| !copies.contains(&reads(p.code())));
         out.copies = before - all.len();
+    }
+    if concepts_only {
+        // The plane of concepts reads concepts, groups and the language, never the identity
+        // of a word (the plane of words and the orders of units have those).
+        let words = |p: &Verified| {
+            p.code()
+                .iter()
+                .any(|i| i.op == LogosOp::Load as u8 && i.mode < 2 && i.d[4] == 0)
+        };
+        let before = all.len();
+        all.retain(|p| !words(p));
+        out.copies += before - all.len();
     }
     let unsalted: std::collections::BTreeSet<Vec<Instr>> =
         enumerated.iter().map(|c| unsalt(c)).collect();
@@ -1532,6 +1549,13 @@ mod tests {
         assert!(s.copies >= 1);
         let copy = reads(base[0].code());
         assert!(s.found.iter().all(|f| reads(f.program.code()) != copy));
+        let identity = |f: &Found| {
+            f.program
+                .code()
+                .iter()
+                .any(|i| i.op == LogosOp::Load as u8 && i.mode < 2 && i.d[4] == 0)
+        };
+        assert!(!s.found.iter().any(identity));
         assert!(search_concepts(&buffer, &base, &[], true, 8, true)
             .found
             .is_empty());

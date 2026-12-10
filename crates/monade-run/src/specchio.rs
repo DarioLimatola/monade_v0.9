@@ -297,42 +297,19 @@ impl Specchio {
         let sleep_every = num(lines.next()).map(|k| k * 1000);
         let near = num(lines.next()).map_or(0, |d| d.min(64) as u32);
         let limit = num(lines.next()).map(|mb| mb << 20);
+        let flags = lines.next().unwrap_or("");
         if let Err(e) = bench::ready(&corpus) {
             return e;
         }
-        self.spawn("bench", move |_| {
-            let s = bench::Settings {
-                unseal: false,
-                sleep_every,
-                limit,
-                near,
-                memory: bench::BENCH_MEMORY_DEFAULT,
-                held: bench::HELD_DEFAULT,
-                mind: None,
-                mixer: bench::MIXER_DEFAULT,
-                words: None,
-                concepts: None,
-                concept_words: bench::CONCEPT_WORDS,
-                concept_bytes: bench::CONCEPT_BYTES,
-                concept_reorganize: false,
-                groups: false,
-                per_work: None,
-                tune: 0,
-                save: None,
-                census: false,
-                skip_redundant: false,
-                levels: monade_core::mixer::Levels::One,
-                logos: bench::Logos::No,
-                logos_bytes: bench::LOGOS_BYTES,
-                exchange: None,
-                logos_mutate: false,
-                logos_sleep: false,
-                concept_logos: false,
-            };
-            match bench::run(&corpus, &s) {
-                Ok(out) => out,
-                Err(e) => format!("bench failed: {e}"),
-            }
+        // The same settings as `monade-run bench` (0.9.13 onward: three levels, concepts,
+        // Logos), with the flags written in the form.
+        let s = match crate::specchio_bench_settings(flags, sleep_every, near, limit) {
+            Ok(s) => s,
+            Err(e) => return format!("bench flags: {e}"),
+        };
+        self.spawn("bench", move |_| match bench::run(&corpus, &s) {
+            Ok(out) => out,
+            Err(e) => format!("bench failed: {e}"),
         })
     }
 
@@ -554,8 +531,9 @@ pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;paddi
 <div class="row"><input id="corpus" placeholder="corpus folder (empty: the default)"></div>
 <div class="row"><label>sleep every (thousand characters, empty: never)</label><input class="small" id="sleep">
 <label>nearest context (bits, empty: off)</label><input class="small" id="near">
-<label>training MB (empty: all)</label><input class="small" id="limit">
-<button class="go" onclick="job('bench',[v('corpus'),v('sleep'),v('near'),v('limit')].join('\n'))">Start</button></div></section>
+<label>training MB (empty: all)</label><input class="small" id="limit"></div>
+<div class="row"><input id="bflags" value="--held 2 --tune-mixer 16" placeholder="other flags of monade-run bench, e.g. --held 2 --tune-mixer 16 --exchange yes">
+<button class="go" onclick="job('bench',[v('corpus'),v('sleep'),v('near'),v('limit'),v('bflags')].join('\n'))">Start</button></div></section>
 
 <section id="checks"><p class="what">The 18 checks: the foundations of 0.6.5, the formats of structure v8 and D34, the determinism of the mind. Each run is saved in runs\.</p>
 <div class="row"><button class="go" onclick="post('check','','o-checks')">Run the checks</button></div><pre id="o-checks"></pre></section>
@@ -656,6 +634,21 @@ mod tests {
             .body
             .contains("no file"));
         let _ = std::fs::remove_dir_all(s.mind_dir.parent().unwrap());
+    }
+
+    /// The bench of Specchio has the settings of the command line: its defaults, its flags.
+    #[test]
+    fn the_bench_of_specchio_is_the_bench_of_the_command_line() {
+        let s = crate::specchio_bench_settings("", Some(1_000_000), 0, Some(18 << 20)).unwrap();
+        assert_eq!(s.levels, monade_core::mixer::Levels::Three);
+        assert_eq!(s.logos, bench::Logos::Yes);
+        assert_eq!((s.sleep_every, s.limit), (Some(1_000_000), Some(18 << 20)));
+        let s = crate::specchio_bench_settings("--tune-mixer 16 --exchange yes", None, 0, None)
+            .unwrap();
+        assert_eq!(s.tune, 16 << 10);
+        assert!(s.exchange.is_some());
+        assert!(crate::specchio_bench_settings("--exchange maybe", None, 0, None).is_err());
+        assert!(crate::specchio_bench_settings("--mind x", None, 0, None).is_err());
     }
 
     #[test]

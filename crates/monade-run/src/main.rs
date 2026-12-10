@@ -810,7 +810,17 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
         Some("yes") => true,
         Some(_) => return Err(CliError::Usage("--unseal is yes".into())),
     };
-    let settings = bench::Settings {
+    let settings = bench_settings(a, from, unseal)?;
+    bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
+}
+
+/// The settings of a bench from its flags (the command line and Specchio alike).
+fn bench_settings(
+    a: &Args,
+    from: Option<PathBuf>,
+    unseal: bool,
+) -> Result<bench::Settings, CliError> {
+    Ok(bench::Settings {
         unseal,
         sleep_every: number(a, "sleep-every")?.map(|k| k * 1000),
         limit: number(a, "limit")?.map(|mb| mb << 20),
@@ -890,8 +900,38 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             Some("skip") => true,
             Some(_) => return Err(CliError::Usage("--redundant is keep or skip".into())),
         },
-    };
-    bench::run(&corpus, &settings).map_err(|e| CliError::Store(StoreError::Io(corpus.clone(), e)))
+    })
+}
+
+/// The settings of a bench of Specchio: the same flags and defaults as the command line,
+/// written on one line (`--tune-mixer 16 --exchange yes`), then sleep, near and limit of the
+/// form on top.
+pub(crate) fn specchio_bench_settings(
+    flags: &str,
+    sleep_every: Option<u64>,
+    near: u32,
+    limit: Option<u64>,
+) -> Result<bench::Settings, String> {
+    let words: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+    let a = Args::parse(&words).map_err(|e| e.to_string())?;
+    if let Some((f, _)) = a
+        .flags
+        .iter()
+        .find(|(f, _)| ["mind", "save", "unseal", "corpus"].contains(&f.as_str()))
+    {
+        return Err(format!("--{f} is not for a bench of Specchio"));
+    }
+    let mut s = bench_settings(&a, None, false).map_err(|e| e.to_string())?;
+    if sleep_every.is_some() {
+        s.sleep_every = sleep_every;
+    }
+    if near > 0 {
+        s.near = near;
+    }
+    if limit.is_some() {
+        s.limit = limit;
+    }
+    Ok(s)
 }
 
 fn yes_no(a: &Args, name: &str, default: bool) -> Result<bool, CliError> {
