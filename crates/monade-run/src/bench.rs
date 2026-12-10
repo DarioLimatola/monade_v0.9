@@ -304,7 +304,19 @@ pub struct Settings {
     pub logos: Logos,
     /// The training text read before the search of Logos (the last positions are its data).
     pub logos_bytes: u64,
+    /// The exchange of the concepts at every sleep (A2; `None` off): the exchange itself or a
+    /// control (targets permuted, random sister digits). With concepts and sleeps.
+    pub exchange: Option<monade_core::exchange::Control>,
+    /// The programs of Logos grow by mutation at every search (B1).
+    pub logos_mutate: bool,
+    /// Logos learns inside the sleep of the mind (B2) instead of a search called by the bench.
+    pub logos_sleep: bool,
+    /// Logos fills the plane of concepts too (B3, three levels and concepts).
+    pub concept_logos: bool,
 }
+
+/// The words kept for the exchange of the concepts (the last ones read in training).
+pub const EXCHANGE_WORDS: usize = 1 << 17;
 
 /// What fills the slots of Logos ([`Settings::logos`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -350,33 +362,62 @@ fn ordinary_logos() -> Vec<monade_core::mind::LogosSlot> {
     .collect()
 }
 
-/// A program of Logos in words: the word positions it reads, digits, tail.
+/// A program of Logos in words: the word positions it reads (with the digits of their
+/// concepts), the tail, the group.
 fn describe_logos(p: &monade_core::logos::Verified) -> String {
     use monade_core::vector::LogosOp;
     let mut pos = Vec::new();
-    let (mut digits, mut tail) = (0, false);
+    let mut digits = Vec::new();
+    let (mut tail, mut group) = (false, false);
     for i in p.code() {
         if i.op == LogosOp::Load as u8 {
             match i.mode {
                 0 | 1 => {
                     pos.push((i.d[3] + 1).to_string());
-                    digits = i.d[4];
+                    digits.push(i.d[4]);
                 }
                 2 => tail = true,
-                _ => {}
+                _ => group = true,
             }
         }
     }
-    let what = if digits == 0 {
-        "words".to_string()
-    } else {
-        format!("concepts at {digits} digits")
+    let same = digits.windows(2).all(|w| w[0] == w[1]);
+    let what = match digits.first() {
+        _ if !same => format!(
+            "words {} back, digits {}",
+            pos.join(","),
+            digits
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        None => "no words".to_string(),
+        Some(0) => format!("words {} back", pos.join(",")),
+        Some(d) => format!("concepts at {d} digits {} back", pos.join(",")),
     };
     format!(
-        "{what} {} back{}",
-        pos.join(","),
-        if tail { " + tail" } else { "" }
+        "{what}{}{}",
+        if tail { " + tail" } else { "" },
+        if group { " + group" } else { "" }
     )
+}
+
+/// Whether a program outside the enumeration was accepted with a gain above every enumerated
+/// program accepted (the gate of B3).
+fn outside_wins(s: &monade_core::logos::Search) -> bool {
+    let best = |out: bool| {
+        s.found
+            .iter()
+            .filter(|f| f.outside == out)
+            .map(|f| f.gain_q16)
+            .max()
+    };
+    match (best(true), best(false)) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 /// The table of the saved mind (`learn`, Specchio): 6 GB, fixed (16 GB of RAM leave room
@@ -876,11 +917,21 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.set_logos(ordinary_logos())
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        Logos::Yes | Logos::Control if s.mind.is_none() => mind.set_logos_keep(LOGOS_POSITIONS),
+        Logos::Yes | Logos::Control if s.mind.is_none() => {
+            mind.set_logos_keep(LOGOS_POSITIONS);
+            mind.set_logos_mutate(s.logos_mutate);
+            mind.set_concept_logos(s.concept_logos);
+            if s.logos_sleep {
+                mind.set_logos_sleep(Some(s.logos == Logos::Control));
+            }
+        }
         _ => {}
     }
     let mut logos_search: Option<(monade_core::logos::Search, u64, u128)> = None;
     let mut logos_searches = 0u64;
+    // Searches where a program outside the enumeration beat the enumerated (B1, B3).
+    let mut logos_outside = 0u64;
+    let mut concept_outside = 0u64;
     let logos_learns = matches!(s.logos, Logos::Yes | Logos::Control) && s.mind.is_none();
     set_words(&mut mind, s.words);
     let mut concepts = match s.concepts {
@@ -898,6 +949,11 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         _ => None,
     };
     let mut reorganized = (0u64, 0u64);
+    // The exchange: sleeps that moved concepts, words moved, levels tried.
+    let mut exchanged = (0u64, 0u64, 0u64);
+    if s.mind.is_none() {
+        mind.set_exchange(s.exchange, EXCHANGE_WORDS);
+    }
     mind.set_skip_redundant(s.skip_redundant);
     let mut train = Reading::default();
     let mut read_bytes = 0u64;
@@ -943,7 +999,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.tune_mixer(&text[..end]);
         }
         let r = mind.learn_bulk(&text);
-        if logos_learns && logos_search.is_none() && read_bytes >= s.logos_bytes {
+        if logos_learns && !s.logos_sleep && logos_search.is_none() && read_bytes >= s.logos_bytes {
             eprintln!(
                 "bench: Logos search on {} positions",
                 mind.logos_positions()
@@ -952,6 +1008,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             let found =
                 mind.train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
             logos_searches += 1;
+            logos_outside += u64::from(outside_wins(&found));
+            concept_outside += u64::from(mind.logos_last_concepts().is_some_and(outside_wins));
             logos_search = Some((found, read_bytes, t.elapsed().as_millis()));
         }
         if let Some((run, _)) = &mut concepts {
@@ -973,16 +1031,33 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         }
         if let Some(every) = s.sleep_every {
             if since_sleep >= every {
-                mind.sleep();
+                let slept = mind.sleep();
+                if slept.concepts_moved > 0 {
+                    exchanged.0 += 1;
+                    exchanged.1 += slept.concepts_moved;
+                }
+                exchanged.2 += slept.exchange_tried;
                 sleeps += 1;
                 since_sleep = 0;
                 // Logos learns at every sleep after the first search: the programs in the
                 // slots are tried again against all the candidates.
-                if logos_learns && logos_search.is_some() {
+                if logos_learns && s.logos_sleep && slept.logos_tried > 0 {
+                    if let Some(found) = mind.logos_last().cloned() {
+                        logos_searches += 1;
+                        logos_outside += u64::from(outside_wins(&found));
+                        concept_outside +=
+                            u64::from(mind.logos_last_concepts().is_some_and(outside_wins));
+                        logos_search = Some((found, read_bytes, 0));
+                    }
+                }
+                if logos_learns && !s.logos_sleep && logos_search.is_some() {
                     let t = Instant::now();
                     let found = mind
                         .train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
                     logos_searches += 1;
+                    logos_outside += u64::from(outside_wins(&found));
+                    concept_outside +=
+                        u64::from(mind.logos_last_concepts().is_some_and(outside_wins));
                     logos_search = Some((found, read_bytes, t.elapsed().as_millis()));
                 }
                 if let Some((run, _)) = &concepts {
@@ -995,6 +1070,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         }
     }
     mind.set_logos_keep(0);
+    mind.set_exchange(None, 0);
     let evicted = mind.evicted();
     let train_ms = start.elapsed().as_millis();
     eprintln!("bench: training complete in {} ms", train_ms);
@@ -1199,6 +1275,20 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 concepts.as_ref().map_or(0, |(r, _)| r.windows.len())
             );
         }
+        if let Some(c) = s.exchange {
+            let _ = writeln!(
+                out,
+                "concepts    exchange{} at every sleep (last {} words, one octal level, MDL on the second half): {} sleeps moved {} words · {} levels tried",
+                match c {
+                    monade_core::exchange::Control::Off => String::new(),
+                    c => format!(" CONTROL {c:?}"),
+                },
+                EXCHANGE_WORDS,
+                exchanged.0,
+                exchanged.1,
+                exchanged.2
+            );
+        }
         if s.concept_reorganize {
             let _ = writeln!(
                 out,
@@ -1230,14 +1320,34 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
         (Some((found, at, ms)), mode) => {
             let _ = writeln!(
                 out,
-                "logos       {}{logos_searches} searches (after {} MB, then at every sleep); the last at {} MB: {} programs tried on {} positions (MDL over the contexts of words, chosen on the first half, confirmed on the second, price log2 K) · {} accepted · {ms} ms",
+                "logos       {}{logos_searches} searches ({}, then at every sleep); the last at {} MB: {} programs tried on {} positions (MDL over the contexts of words, chosen on the first half, confirmed on the second, price log2 K) · {} accepted · {ms} ms",
                 if mode == Logos::Control { "CONTROL (targets moved) " } else { "" },
-                s.logos_bytes >> 20,
+                if s.logos_sleep {
+                    "in the sleep of the mind, once its positions are full".to_string()
+                } else {
+                    format!("after {} MB", s.logos_bytes >> 20)
+                },
                 at >> 20,
                 found.tried,
                 found.positions,
                 found.found.len()
             );
+            if s.logos_mutate {
+                let _ = writeln!(
+                    out,
+                    "logos       mutation (B1): {} mutants of the programs kept in the last search · a program outside the enumeration beat the enumerated in {logos_outside} of {logos_searches} searches",
+                    found.mutants
+                );
+            }
+            if let Some(c) = mind.logos_last_concepts() {
+                let _ = writeln!(
+                    out,
+                    "logos       plane of concepts (B3, slots 8 … 15, contexts written by hand off): the last search tried {} programs ({} mutants) · {} accepted · a program outside the enumeration beat the enumerated in {concept_outside} of {logos_searches} searches",
+                    c.tried,
+                    c.mutants,
+                    c.found.len()
+                );
+            }
             for l in mind.logos() {
                 let _ = writeln!(
                     out,
@@ -1484,6 +1594,10 @@ mod tests {
             levels: monade_core::mixer::Levels::One,
             logos: Logos::No,
             logos_bytes: LOGOS_BYTES,
+            exchange: None,
+            logos_mutate: false,
+            logos_sleep: false,
+            concept_logos: false,
             save: None,
             census: false,
         };
@@ -1550,6 +1664,10 @@ mod tests {
             levels: monade_core::mixer::Levels::One,
             logos: Logos::No,
             logos_bytes: LOGOS_BYTES,
+            exchange: None,
+            logos_mutate: false,
+            logos_sleep: false,
+            concept_logos: false,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1633,6 +1751,10 @@ mod tests {
             levels: monade_core::mixer::Levels::One,
             logos: Logos::No,
             logos_bytes: LOGOS_BYTES,
+            exchange: None,
+            logos_mutate: false,
+            logos_sleep: false,
+            concept_logos: false,
             save: None,
             census: false,
         };
@@ -1724,6 +1846,10 @@ mod tests {
             levels: monade_core::mixer::Levels::One,
             logos: Logos::No,
             logos_bytes: LOGOS_BYTES,
+            exchange: None,
+            logos_mutate: false,
+            logos_sleep: false,
+            concept_logos: false,
             save: None,
             census: false,
         };

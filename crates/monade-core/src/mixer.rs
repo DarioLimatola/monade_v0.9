@@ -748,6 +748,48 @@ impl Mixer {
         }
     }
 
+    /// The pressure of the error on context slot `o` in the last unit coded (A2): the sum over
+    /// its decisions of the error of the first mixer times the input of the slot (its map),
+    /// the direction its weight was pushed. Integers; 0 if the slot gave no input.
+    pub(crate) fn pressure(&self, o: usize) -> i32 {
+        if o >= self.levels.slots() {
+            return 0;
+        }
+        let i = self.levels.input(o);
+        let mut s = 0i64;
+        for d in self
+            .trace
+            .iter()
+            .filter(|d| !d.flag && d.mask & (1 << i) != 0)
+        {
+            let err = (i32::from(d.y) << 12) - sq(d.d[0]);
+            s += (i64::from(err) * i64::from(d.x[2 * i])) >> 10;
+        }
+        s.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    /// The weight of context slot `o` in the first level (B3: a program of Logos lives while it
+    /// is above 0): the mean of the two weights of its input over the weight sets that learned
+    /// (moved from the start), Q16; `None` if none did.
+    pub(crate) fn slot_weight(&self, o: usize) -> Option<i64> {
+        if o >= self.levels.slots() {
+            return None;
+        }
+        let i = self.levels.input(o);
+        let (mut sum, mut n) = (0i64, 0i64);
+        for ws in [&self.w1, &self.w2, &self.w3, &self.w4] {
+            let k = ws.n;
+            for set in 0..ws.w.len() / k.max(1) {
+                let (a, b) = (ws.w[set * k + 2 * i], ws.w[set * k + 2 * i + 1]);
+                if a != W0 || b != W0 {
+                    sum += i64::from(a) + i64::from(b);
+                    n += 2;
+                }
+            }
+        }
+        (n > 0).then(|| sum / n)
+    }
+
     /// The levels of this mixer.
     pub fn levels(&self) -> Levels {
         self.levels

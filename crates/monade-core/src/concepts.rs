@@ -70,7 +70,11 @@ pub const ENDING: (usize, usize) = (3, 5);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lexicon {
     exact: BTreeMap<String, u16>,
-    ending: BTreeMap<String, u16>,
+    /// The ending → the word that gives it (index into `order`): a rare word follows the
+    /// address of its donor when it changes ([`Lexicon::set`]).
+    ending: BTreeMap<String, u32>,
+    /// The words with their own address, most frequent first.
+    order: Vec<String>,
 }
 
 impl Lexicon {
@@ -79,7 +83,12 @@ impl Lexicon {
     pub fn new(words: &[(String, u16)], spelling: bool) -> Lexicon {
         let mut lex = Lexicon::default();
         for (w, a) in words {
-            lex.exact.entry(w.clone()).or_insert(*a);
+            if lex.exact.contains_key(w) {
+                continue;
+            }
+            lex.exact.insert(w.clone(), *a);
+            let i = lex.order.len() as u32;
+            lex.order.push(w.clone());
             if !spelling {
                 continue;
             }
@@ -87,11 +96,53 @@ impl Lexicon {
             for n in ENDING.0..=ENDING.1 {
                 if chars.len() > n {
                     let end: String = chars[chars.len() - n..].iter().collect();
-                    lex.ending.entry(end).or_insert(*a);
+                    lex.ending.entry(end).or_insert(i);
                 }
             }
         }
         lex
+    }
+
+    /// Whether a word has its own address (not by its ending).
+    pub fn has(&self, word: &str) -> bool {
+        self.exact.contains_key(word)
+    }
+
+    /// The word whose ending gives a rare word its concept ([`Lexicon::get`]), if any.
+    pub fn donor(&self, word: &str) -> Option<&str> {
+        if self.exact.contains_key(word) || self.ending.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        for n in (ENDING.0..=ENDING.1).rev() {
+            if chars.len() > n {
+                let end: String = chars[chars.len() - n..].iter().collect();
+                if let Some(&i) = self.ending.get(&end) {
+                    return self.order.get(i as usize).map(String::as_str);
+                }
+            }
+        }
+        None
+    }
+
+    /// Gives a word with its own address a new one (the exchange, A2); the rare words that
+    /// take their concept from it by their ending follow. False if the word has none.
+    ///
+    /// ```
+    /// use monade_core::concepts::Lexicon;
+    /// let mut lex = Lexicon::new(&[("nazione".to_string(), 0o12)], true);
+    /// assert!(lex.set("nazione", 0o13));
+    /// assert_eq!(lex.get("stazione"), 0o13);
+    /// assert!(!lex.set("casa", 1));
+    /// ```
+    pub fn set(&mut self, word: &str, addr: u16) -> bool {
+        match self.exact.get_mut(word) {
+            Some(a) => {
+                *a = addr;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether there are no concepts.
@@ -116,8 +167,13 @@ impl Lexicon {
         for n in (ENDING.0..=ENDING.1).rev() {
             if chars.len() > n {
                 let end: String = chars[chars.len() - n..].iter().collect();
-                if let Some(&a) = self.ending.get(&end) {
-                    return a;
+                if let Some(&i) = self.ending.get(&end) {
+                    return self
+                        .order
+                        .get(i as usize)
+                        .and_then(|w| self.exact.get(w))
+                        .copied()
+                        .unwrap_or(NONE);
                 }
             }
         }

@@ -15,7 +15,7 @@
 //! | Opcode | Mode 0 | Mode 1 | Mode 2 | Mode 3 |
 //! |---|---|---|---|---|
 //! | GEN | `d = mix(V)` | `d = V · SALT` | `d = 0` | — |
-//! | LOAD | `d = rot(word(D3, D4), V)` | `d ^= rot(word(D3, D4), V)` | `d = rot(tail, V)` | `d = rot(group, V)` |
+//! | LOAD | `d = rot(word(D3, D4), V)` | `d ^= rot(word(D3, D4), V)` | `d = rot(tail, V)` | `d = rot(source(D4), V)` |
 //! | BIND | `d = a ^ b` | `d ^= a` | — | — |
 //! | PERM | `d = rot(a, V)` | — | — | — |
 //! | BUNDLE | `d = majority(a, b, c)` | — | — | — |
@@ -26,6 +26,8 @@
 //! `word(p, k)` is the vector of the word `p` places back (0: the last one): with `k = 0` its
 //! identity, with `k = 1 … 3` the first `k` digits of its concept. A word, a concept, a tail or
 //! a group that is missing gives no context (as the contexts of words of the mind).
+//! `source(k)` (B3, the plane of concepts): `k = 0` the group of the last 8 words, `1` the group
+//! before it (8 words back), `2` the language of the last words.
 //! The only primitive now is `return` (`V = 0`).
 //!
 //! # Example
@@ -41,7 +43,7 @@
 //!     Instr::new(LogosOp::Call, 0, [0, 0, 1, 0, 0], 0),
 //! ])
 //! .unwrap();
-//! let w = Window { ids: [7, 3, 0, 0, 0, 0, 0, 0], concepts: [u16::MAX; 8], len: 2, tail: 5, group: None };
+//! let w = Window { ids: [7, 3, 0, 0, 0, 0, 0, 0], len: 2, tail: 5, ..Window::default() };
 //! assert!(p.run(&w).is_some());
 //! assert_eq!(p.run(&Window::default()), None);
 //! ```
@@ -74,6 +76,11 @@ pub struct Window {
     pub tail: u32,
     /// The concept of the group of the last 8 words, if any.
     pub group: Option<u16>,
+    /// The concept of the group before it (8 words back), if any (B3).
+    pub group_before: Option<u16>,
+    /// The language of the last words (the first digit of their concepts most frequent; 8:
+    /// none) (B3).
+    pub language: u8,
 }
 
 impl Default for Window {
@@ -84,6 +91,8 @@ impl Default for Window {
             len: 0,
             tail: u32::MAX - 1,
             group: None,
+            group_before: None,
+            language: 8,
         }
     }
 }
@@ -213,6 +222,7 @@ enum Op {
     Group {
         d: usize,
         rot: u32,
+        src: u8,
     },
     Bind {
         d: usize,
@@ -313,7 +323,16 @@ pub fn verify(code: &[Instr]) -> Result<Verified, LogosError> {
                 }
             }
             (LogosOp::Load, 2) => Op::Tail { d, rot },
-            (LogosOp::Load, 3) => Op::Group { d, rot },
+            (LogosOp::Load, 3) => {
+                if k > 2 {
+                    return Err(LogosError::Operand);
+                }
+                Op::Group {
+                    d,
+                    rot,
+                    src: k as u8,
+                }
+            }
             (LogosOp::Bind, 0) => Op::Bind {
                 d,
                 a: read(a)?,
@@ -435,9 +454,14 @@ impl Verified {
                     r[d] = if xor { r[d] ^ v } else { v };
                 }
                 Op::Tail { d, rot } => r[d] = unit_vector(w.tail).rotate_left(rot),
-                Op::Group { d, rot } => {
-                    let g = w.group?;
-                    r[d] = unit_vector(u32::from(g) | 0x4000_0000).rotate_left(rot);
+                Op::Group { d, rot, src } => {
+                    let x = match src {
+                        0 => u32::from(w.group?) | 0x4000_0000,
+                        1 => u32::from(w.group_before?) | 0x4000_0000,
+                        _ if w.language < 8 => u32::from(w.language) | 0x2000_0000,
+                        _ => return None,
+                    };
+                    r[d] = unit_vector(x).rotate_left(rot);
                 }
                 Op::Bind { d, a, b } => r[d] = r[a] ^ r[b],
                 Op::BindInto { d, a } => r[d] ^= r[a],
@@ -490,10 +514,7 @@ pub fn words_program(positions: &[u8], digits: u8, tail: bool, salt: u32) -> Vec
 
 /// The positions a search needs at least (two halves of 16 blocks).
 pub const MIN_POSITIONS: usize = 2 * 16 * BLOCK;
-/// Positions of a block of the confidence bound (neighbouring positions are correlated).
-const BLOCK: usize = 256;
-/// Candidates kept after the first half, confirmed on the second.
-const SHORTLIST: usize = 16;
+use crate::learnable::BLOCK;
 /// The salt of the first candidate (the contexts of words of the mind use 2 … 4).
 const SALT0: u32 = 16;
 
@@ -504,6 +525,9 @@ pub struct Found {
     pub program: Verified,
     /// Bits saved on the second half of the buffer, beyond its cost (Q16).
     pub gain_q16: i64,
+    /// Not among the enumerated candidates ([`candidates`]), whatever its salt: a program
+    /// grown by mutation (B1).
+    pub outside: bool,
 }
 
 /// What a search did.
@@ -515,6 +539,10 @@ pub struct Search {
     pub positions: usize,
     /// The programs accepted, best first.
     pub found: Vec<Found>,
+    /// Mutants of the programs kept among the programs tried (B1, [`search_with`]).
+    pub mutants: usize,
+    /// Candidates left out as copies of a context of the base (with mutation, B3).
+    pub copies: usize,
 }
 
 /// Counts of the contexts of one model, for the Witten-Bell estimate.
@@ -578,6 +606,96 @@ pub fn candidates() -> Vec<Vec<Instr>> {
     out
 }
 
+/// The salt of the first candidate of the plane of concepts.
+const SALT_CONCEPTS: u32 = 4096;
+
+/// The candidates of the plane of concepts (B3), in a fixed order: the classes (1 … 3 digits)
+/// of the last 0 … 4 words, with or without the tail, bound with nothing, the language, the
+/// group, the group before it, or both groups. The six contexts of the plane written by hand
+/// (0.9.13) are among them, as members of the family, not as seeds.
+///
+/// ```
+/// use monade_core::logos::{concept_candidates, verify};
+/// let c = concept_candidates();
+/// assert!(c.iter().all(|p| verify(p).is_ok()));
+/// assert_eq!(c.len(), 104);
+/// ```
+pub fn concept_candidates() -> Vec<Vec<Instr>> {
+    let mut out = Vec::new();
+    // Sources of LOAD mode 3: none, language, group, group before, both groups.
+    let extras: [&[u8]; 5] = [&[], &[2], &[0], &[1], &[0, 1]];
+    for n in 0..=4u8 {
+        for digits in 1..=3u8 {
+            if n == 0 && digits > 1 {
+                continue;
+            }
+            for tail in [true, false] {
+                for extra in extras {
+                    if n == 0 && extra.is_empty() {
+                        continue;
+                    }
+                    let mut code = Vec::new();
+                    let mut have = false;
+                    if tail {
+                        code.push(Instr::new(LogosOp::Load, 2, [0; 5], 29));
+                        have = true;
+                    }
+                    for p in 0..n {
+                        code.push(Instr::new(
+                            LogosOp::Load,
+                            u8::from(have),
+                            [0, 0, 0, p, digits],
+                            (11 * u32::from(p) + 5) & 63,
+                        ));
+                        have = true;
+                    }
+                    for (j, &src) in extra.iter().enumerate() {
+                        let rot = (41 + 17 * j as u32) & 63;
+                        if have {
+                            code.push(Instr::new(LogosOp::Load, 3, [2, 0, 0, 0, src], rot));
+                            code.push(Instr::new(LogosOp::Bind, 1, [0, 2, 0, 0, 0], 0));
+                        } else {
+                            code.push(Instr::new(LogosOp::Load, 3, [0, 0, 0, 0, src], rot));
+                            have = true;
+                        }
+                    }
+                    let salt = SALT_CONCEPTS + out.len() as u32;
+                    code.push(Instr::new(LogosOp::Gen, 1, [1, 0, 0, 0, 0], salt));
+                    code.push(Instr::new(LogosOp::Call, 0, [0, 0, 1, 0, 0], 0));
+                    if code.len() <= MAX_LEN {
+                        out.push(code);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Searches programs of the plane of concepts (B3): [`search_family`] over
+/// [`concept_candidates`], the programs accepted different in what they read, no copy of a
+/// context of the base, the programs kept favoured (hysteresis).
+pub fn search_concepts(
+    buffer: &[(Window, u32)],
+    base: &[Verified],
+    kept: &[Verified],
+    shift: bool,
+    max: usize,
+    mutate: bool,
+) -> Search {
+    search_in(
+        buffer,
+        base,
+        kept,
+        shift,
+        max,
+        mutate,
+        &concept_candidates(),
+        reads,
+        true,
+    )
+}
+
 /// Weights of the adaptive mixtures, Q16: one half, and the start of a program.
 const LAMBDA_HALF: u32 = 1 << 15;
 const LAMBDA_START: u32 = 1 << 12;
@@ -594,18 +712,6 @@ fn adapt(lam: u32, a: u64, b: u64, mixed: u64) -> u32 {
     let d = ((i128::from(b) - i128::from(a)) << 16) / i128::from(mixed.max(1));
     let d = d.clamp(-(8 << 16), 8 << 16) >> 8;
     (i128::from(lam) + d).clamp(0, 1 << 16) as u32
-}
-
-/// The integer square root.
-fn isqrt(x: u64) -> u64 {
-    if x < 2 {
-        return x;
-    }
-    let mut r = (x as u128).isqrt() as u64;
-    while r * r > x {
-        r -= 1;
-    }
-    r
 }
 
 /// Searches the programs of [`candidates`] (and the programs `kept`, already in the slots)
@@ -630,6 +736,90 @@ pub fn search(
     kept: &[Verified],
     shift: bool,
     max: usize,
+) -> Search {
+    search_with(buffer, base, kept, shift, max, false)
+}
+
+/// [`search`], and with `mutate` the programs kept grow (B1, Logos evolutive): every one
+/// proposes its [`neighbours`] (8 mutations, verified, new), tried with the candidates, so the
+/// `K` of the price grows with them; the mutations of a position go first to the positions of
+/// the window that predict best where the base predicts worst (the residual).
+pub fn search_with(
+    buffer: &[(Window, u32)],
+    base: &[Verified],
+    kept: &[Verified],
+    shift: bool,
+    max: usize,
+    mutate: bool,
+) -> Search {
+    search_family(
+        buffer,
+        base,
+        kept,
+        shift,
+        max,
+        mutate,
+        &candidates(),
+        word_positions,
+    )
+}
+
+/// The word positions a program reads: two programs accepted by a search of [`candidates`]
+/// read different words.
+fn word_positions(code: &[Instr]) -> Vec<u8> {
+    code.iter()
+        .filter(|i| i.op == LogosOp::Load as u8 && i.mode < 2)
+        .map(|i| i.d[3])
+        .collect()
+}
+
+/// What a program reads, whatever its salt, its rotations and its order: the programs
+/// accepted by a search of [`concept_candidates`] differ in it.
+fn reads(code: &[Instr]) -> Vec<u8> {
+    let mut r: Vec<[u8; 3]> = code
+        .iter()
+        .filter(|i| i.op == LogosOp::Load as u8)
+        .map(|i| [if i.mode < 2 { 0 } else { i.mode }, i.d[3], i.d[4]])
+        .collect();
+    r.sort_unstable();
+    r.dedup();
+    r.concat()
+}
+
+/// [`search_with`] over another `family` of candidates (in a fixed order), the programs
+/// accepted distinct by `key` (B3: the plane of concepts, [`concept_candidates`]).
+#[allow(clippy::too_many_arguments)]
+pub fn search_family(
+    buffer: &[(Window, u32)],
+    base: &[Verified],
+    kept: &[Verified],
+    shift: bool,
+    max: usize,
+    mutate: bool,
+    family: &[Vec<Instr>],
+    key: fn(&[Instr]) -> Vec<u8>,
+) -> Search {
+    search_in(buffer, base, kept, shift, max, mutate, family, key, mutate)
+}
+
+/// A program kept in its slot stays unless a new one gains more by this fraction (1/8):
+/// a slot that changes program starts again, so it changes only for a clear gain.
+const STAY_SHIFT: u32 = 3;
+
+/// The search itself; `evolve`: the candidates that read exactly what a context of the base
+/// reads (a copy under another salt or rotation) are left out, and the programs kept stay
+/// unless beaten by [`STAY_SHIFT`] (hysteresis).
+#[allow(clippy::too_many_arguments)]
+fn search_in(
+    buffer: &[(Window, u32)],
+    base: &[Verified],
+    kept: &[Verified],
+    shift: bool,
+    max: usize,
+    mutate: bool,
+    family: &[Vec<Instr>],
+    key: fn(&[Instr]) -> Vec<u8>,
+    evolve: bool,
 ) -> Search {
     let n = buffer.len();
     let mut out = Search {
@@ -680,98 +870,322 @@ pub fn search(
         }
     }
     let mut all: Vec<Verified> = kept.to_vec();
-    all.extend(candidates().iter().filter_map(|c| verify(c).ok()));
-    out.tried = all.len();
-    let half = n / 2;
-    // The candidates in parallel, in fixed chunks: the result does not depend on the threads.
-    let score = |prog: &Verified| {
-        let mut m = Counts::default();
-        let mut gains = Vec::with_capacity(n);
-        // The program joins the base in an adaptive mixture that starts almost without it:
-        // it gains only where its context predicts better than the base.
-        let mut lam = LAMBDA_START;
-        for (i, (w, _)) in buffer.iter().enumerate() {
-            let y = target(i);
-            let key = prog.run(w);
-            let pc = m.p(key, y, back[i]);
-            let p = mix2(back[i], pc, lam);
-            lam = adapt(lam, back[i], pc, p);
-            gains.push(base_cost[i] - crate::mix::cost_q16(p, 1 << 32) as i64);
-            m.add(key, y);
-        }
-        let cost = (prog.bits() << 16) as i64;
-        (gains[..half].iter().sum::<i64>() - cost, gains)
-    };
-    let chunk = all.len().div_ceil(8).max(1);
-    let parts: Vec<Vec<(i64, Vec<i64>)>> = std::thread::scope(|sc| {
-        let handles: Vec<_> = all
-            .chunks(chunk)
-            .map(|c| sc.spawn(move || c.iter().map(score).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut scored: Vec<(i64, usize, Verified, Vec<i64>)> = parts
-        .into_iter()
-        .flatten()
-        .zip(all)
-        .enumerate()
-        .map(|(ci, ((a, gains), prog))| (a, ci, prog, gains))
-        .collect();
-    scored.sort_by_key(|s| (core::cmp::Reverse(s.0), s.1));
-    scored.truncate(SHORTLIST);
-    let price = (crate::mix::log2_q16(out.tried as u64)) as i64;
-    let mut confirmed: Vec<(i64, usize, Verified)> = Vec::new();
-    for (_, ci, prog, gains) in scored {
-        let b = &gains[half..];
-        let blocks: Vec<i64> = b.chunks_exact(BLOCK).map(|c| c.iter().sum()).collect();
-        let k = blocks.len() as i64;
-        let sum: i64 = blocks.iter().sum();
-        let mean = sum / k;
-        let var = blocks
-            .iter()
-            .map(|&x| ((x - mean) as i128).pow(2))
-            .sum::<i128>()
-            / (k - 1).max(1) as i128;
-        // 1.645 · sd · sqrt(k), in integers.
-        let bound = 1645
-            * isqrt((var.min(i128::from(u64::MAX)) as u64).saturating_mul(k as u64)) as i64
-            / 1000;
-        let gain = sum - ((prog.bits() << 16) as i64) - price;
-        if gain - bound > 0 {
-            confirmed.push((gain, ci, prog));
+    let enumerated = family;
+    all.extend(enumerated.iter().filter_map(|c| verify(c).ok()));
+    if mutate && !kept.is_empty() {
+        let rank = residual_rank(buffer, &target, &back, &base_cost);
+        let mut seen: std::collections::BTreeSet<Vec<Instr>> =
+            all.iter().map(|p| p.code().to_vec()).collect();
+        for p in kept {
+            for m in neighbours(p, &rank) {
+                if seen.insert(m.code().to_vec()) {
+                    all.push(m);
+                    out.mutants += 1;
+                }
+            }
         }
     }
-    confirmed.sort_by_key(|c| (core::cmp::Reverse(c.0), c.1));
-    let mut used: Vec<Vec<u8>> = Vec::new();
-    for (gain, _, prog) in confirmed {
-        let positions: Vec<u8> = prog
-            .code()
-            .iter()
-            .filter(|i| i.op == LogosOp::Load as u8 && i.mode < 2)
-            .map(|i| i.d[3])
-            .collect();
-        if used.contains(&positions) {
-            continue;
+    if evolve {
+        let copies: Vec<Vec<u8>> = base.iter().map(|b| reads(b.code())).collect();
+        let before = all.len();
+        all.retain(|p| !copies.contains(&reads(p.code())));
+        out.copies = before - all.len();
+    }
+    let unsalted: std::collections::BTreeSet<Vec<Instr>> =
+        enumerated.iter().map(|c| unsalt(c)).collect();
+    let mut l = Programs {
+        buffer,
+        shift,
+        back,
+        base_cost,
+        all,
+        max,
+        key,
+        kept: if evolve { kept.to_vec() } else { Vec::new() },
+        found: Vec::new(),
+    };
+    out.tried = crate::learnable::learn(&mut l);
+    out.found = l.found;
+    for f in &mut out.found {
+        f.outside = !unsalted.contains(&unsalt(f.program.code()));
+    }
+    out
+}
+
+/// A program with the constants of its `GEN` zeroed (the salts): two programs that differ only
+/// there compute the same contexts under other keys.
+fn unsalt(code: &[Instr]) -> Vec<Instr> {
+    code.iter()
+        .map(|i| {
+            let mut i = *i;
+            if i.op == LogosOp::Gen as u8 {
+                i.v = 0;
+            }
+            i
+        })
+        .collect()
+}
+
+/// The positions of the window (0 … 7) in the order the mutations try them (B1): by the bits
+/// the context of the word at that position alone saves over the base on the positions of the
+/// first half where the base costs more than its median (the residual is high).
+fn residual_rank(
+    buffer: &[(Window, u32)],
+    target: &dyn Fn(usize) -> u32,
+    back: &[u64],
+    base_cost: &[i64],
+) -> [u8; 8] {
+    let half = buffer.len() / 2;
+    let mut sorted = base_cost[..half].to_vec();
+    let mid = half / 2;
+    let median = if sorted.is_empty() {
+        0
+    } else {
+        *sorted.select_nth_unstable(mid).1
+    };
+    let mut score = [(0i64, 0u8); 8];
+    for (p, sc) in score.iter_mut().enumerate() {
+        let mut m = Counts::default();
+        let mut lam = LAMBDA_START;
+        let mut gain = 0i64;
+        for (i, (w, _)) in buffer[..half].iter().enumerate() {
+            let y = target(i);
+            let key = (p < usize::from(w.len)).then(|| unit_vector(w.ids[p]) ^ p as u64);
+            let pc = m.p(key, y, back[i]);
+            let q = mix2(back[i], pc, lam);
+            lam = adapt(lam, back[i], pc, q);
+            if base_cost[i] >= median {
+                gain += base_cost[i] - crate::mix::cost_q16(q, 1 << 32) as i64;
+            }
+            m.add(key, y);
         }
-        used.push(positions);
-        out.found.push(Found {
-            program: prog,
-            gain_q16: gain,
-        });
-        if out.found.len() == max {
-            break;
+        *sc = (gain, p as u8);
+    }
+    score.sort_by_key(|&(g, p)| (core::cmp::Reverse(g), p));
+    score.map(|s| s.1)
+}
+
+/// The mutations of a program (B1): 8 kinds, one neighbour each if it verifies and differs.
+const KINDS: u64 = 8;
+/// Tries of a kind before it gives up.
+const TRIES: u64 = 4;
+
+/// The neighbours of a program (B1, Logos evolutive): at most 8, one per kind of mutation —
+/// (0) a word read as the tail or the group, (1) a rotation `V` changed, (2) a word read at
+/// another position (the positions of `rank` first), (3) other digits of a concept, (4) one
+/// more word read, (5) one word less, (6) the group bound in, (7) a position and digits
+/// together. The random choices come from [`crate::mind::SEED`] and the program itself, so the
+/// same program has the same neighbours on every machine; each is checked by [`verify`].
+///
+/// ```
+/// use monade_core::logos::{neighbours, verify, words_program};
+/// let p = verify(&words_program(&[0, 2], 0, true, 40)).unwrap();
+/// let n = neighbours(&p, &[1, 3, 4, 5, 6, 7, 0, 2]);
+/// assert!(!n.is_empty() && n.len() <= 8);
+/// assert!(n.iter().all(|m| m != &p));
+/// assert_eq!(n, neighbours(&p, &[1, 3, 4, 5, 6, 7, 0, 2]));
+/// ```
+pub fn neighbours(p: &Verified, rank: &[u8; 8]) -> Vec<Verified> {
+    let mut h = SEED ^ 0x6c6f_676f_735f_6231;
+    for i in p.code() {
+        h = mix64(h ^ i.to_word().map_or(0, u64::from_le_bytes));
+    }
+    let mut out: Vec<Verified> = Vec::new();
+    for kind in 0..KINDS {
+        for t in 0..TRIES {
+            let r = mix64(h ^ (kind << 8) ^ t);
+            let Some(code) = mutate(p.code(), kind, r, rank) else {
+                continue;
+            };
+            if let Ok(m) = verify(&code) {
+                if &m != p && !out.contains(&m) {
+                    out.push(m);
+                    break;
+                }
+            }
         }
     }
     out
+}
+
+/// One mutation of a kind (see [`neighbours`]); `None` if the kind does not apply.
+fn mutate(code: &[Instr], kind: u64, r: u64, rank: &[u8; 8]) -> Option<Vec<Instr>> {
+    let mut c = code.to_vec();
+    let words: Vec<usize> = (0..c.len())
+        .filter(|&i| c[i].op == LogosOp::Load as u8 && c[i].mode < 2)
+        .collect();
+    let read: Vec<u8> = words.iter().map(|&i| c[i].d[3]).collect();
+    let pick = |n: usize| (r >> 16) as usize % n.max(1);
+    let free = rank.iter().copied().find(|p| !read.contains(p));
+    let last = c.len().checked_sub(1)?;
+    match kind {
+        0 => {
+            let &i = words.get(pick(words.len()))?;
+            let mode = 2 + (r & 1) as u8;
+            if c[i].mode == 0 {
+                c[i].mode = mode;
+                c[i].d[3] = 0;
+                c[i].d[4] = 0;
+            } else {
+                let d = c[i].d[0];
+                c[i] = Instr::new(LogosOp::Load, mode, [6, 0, 0, 0, 0], c[i].v);
+                c.insert(i + 1, Instr::new(LogosOp::Bind, 1, [d, 6, 0, 0, 0], 0));
+            }
+        }
+        1 => {
+            let rot: Vec<usize> = (0..c.len())
+                .filter(|&i| c[i].op == LogosOp::Load as u8 || c[i].op == LogosOp::Perm as u8)
+                .collect();
+            let &i = rot.get(pick(rot.len()))?;
+            c[i].v = (c[i].v + 1 + (r % 63) as u32) & 63;
+        }
+        2 => {
+            let &i = words.get(pick(words.len()))?;
+            c[i].d[3] = free?;
+        }
+        3 => {
+            let &i = words.get(pick(words.len()))?;
+            c[i].d[4] = (c[i].d[4] + 1 + (r % 3) as u8) % 4;
+        }
+        4 => {
+            let p = free?;
+            let digits = words.first().map_or(0, |&i| c[i].d[4]);
+            let written = c[..last]
+                .iter()
+                .any(|i| i.d[0] == 0 && i.op != LogosOp::Call as u8);
+            let v = (11 * words.len() + 3) as u32 & 63;
+            c.insert(
+                last,
+                Instr::new(LogosOp::Load, u8::from(written), [0, 0, 0, p, digits], v),
+            );
+        }
+        5 => {
+            if words.len() < 2 {
+                return None;
+            }
+            let i = words[pick(words.len())];
+            let gone = c.remove(i);
+            if gone.mode == 0 {
+                // The next write of the register becomes its first.
+                if let Some(j) = (i..c.len()).find(|&j| c[j].d[0] == gone.d[0]) {
+                    if c[j].op == LogosOp::Load as u8 && c[j].mode == 1 {
+                        c[j].mode = 0;
+                    }
+                }
+            }
+        }
+        6 => {
+            let rot = (r % 64) as u32;
+            c.insert(last, Instr::new(LogosOp::Load, 3, [6, 0, 0, 0, 0], rot));
+            c.insert(last + 1, Instr::new(LogosOp::Bind, 1, [0, 6, 0, 0, 0], 0));
+        }
+        _ => {
+            let &i = words.get(pick(words.len()))?;
+            c[i].d[3] = free?;
+            c[i].d[4] = (c[i].d[4] + 1 + (r % 3) as u8) % 4;
+        }
+    }
+    Some(c)
+}
+
+/// The search of programs as a [`crate::learnable::Learnable`]: the candidates over the code
+/// of the base (`back`, its cost at every position).
+struct Programs<'a> {
+    buffer: &'a [(Window, u32)],
+    shift: bool,
+    back: Vec<u64>,
+    base_cost: Vec<i64>,
+    all: Vec<Verified>,
+    max: usize,
+    key: fn(&[Instr]) -> Vec<u8>,
+    /// The programs kept, favoured by [`STAY_SHIFT`] (empty: no hysteresis).
+    kept: Vec<Verified>,
+    found: Vec<Found>,
+}
+
+impl Programs<'_> {
+    fn target(&self, i: usize) -> u32 {
+        let n = self.buffer.len();
+        if self.shift {
+            self.buffer[(i + n / 2) % n].1
+        } else {
+            self.buffer[i].1
+        }
+    }
+}
+
+impl crate::learnable::Learnable for Programs<'_> {
+    type Candidate = Verified;
+
+    fn propose(&self) -> Vec<Verified> {
+        self.all.clone()
+    }
+
+    fn cost_bits(&self, p: &Verified) -> u64 {
+        p.bits()
+    }
+
+    fn gains(&self, prog: &Verified) -> Vec<i64> {
+        let mut m = Counts::default();
+        let mut gains = Vec::with_capacity(self.buffer.len());
+        // The program joins the base in an adaptive mixture that starts almost without it:
+        // it gains only where its context predicts better than the base.
+        let mut lam = LAMBDA_START;
+        for (i, (w, _)) in self.buffer.iter().enumerate() {
+            let y = self.target(i);
+            let key = prog.run(w);
+            let pc = m.p(key, y, self.back[i]);
+            let p = mix2(self.back[i], pc, lam);
+            lam = adapt(lam, self.back[i], pc, p);
+            gains.push(self.base_cost[i] - crate::mix::cost_q16(p, 1 << 32) as i64);
+            m.add(key, y);
+        }
+        gains
+    }
+
+    /// At most `max` programs, different by the key of the family (the word positions).
+    fn apply(&mut self, mut accepted: Vec<(Verified, i64)>) {
+        if !self.kept.is_empty() {
+            let kept = &self.kept;
+            // A stable sort: ties keep the order of the cycle.
+            accepted.sort_by_key(|(p, g)| {
+                let bonus = if kept.contains(p) {
+                    g.max(&0) >> STAY_SHIFT
+                } else {
+                    0
+                };
+                core::cmp::Reverse(g + bonus)
+            });
+        }
+        let mut used: Vec<Vec<u8>> = Vec::new();
+        for (prog, gain) in accepted {
+            if self.found.len() == self.max {
+                break;
+            }
+            let positions = (self.key)(prog.code());
+            if used.contains(&positions) {
+                continue;
+            }
+            used.push(positions);
+            self.found.push(Found {
+                program: prog,
+                gain_q16: gain,
+                outside: false,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    const GOLDEN_SEARCH: [u64; 3] = [
+        0x5e46_3bed_5bd2_b500,
+        0xfeae_b39a_7343_c8e6,
+        0xc2ae_2822_5b8c_4dbe,
+    ];
 
     #[test]
     fn the_verifier_refuses_what_it_must() {
@@ -827,6 +1241,31 @@ mod tests {
         assert_eq!(g.run(&w), None);
         w.group = Some(9);
         assert!(g.run(&w).is_some());
+    }
+
+    /// B3: LOAD mode 3 reads the group, the group before it or the language (`D4` 0, 1, 2),
+    /// nothing when missing; `D4` above 2 is refused.
+    #[test]
+    fn the_sources_of_the_plane_of_concepts() {
+        let load = |src| {
+            verify(&[
+                Instr::new(LogosOp::Load, 3, [0, 0, 0, 0, src], 5),
+                Instr::new(LogosOp::Gen, 1, [1, 0, 0, 0, 0], 9),
+                Instr::new(LogosOp::Call, 0, [0, 0, 1, 0, 0], 0),
+            ])
+        };
+        assert_eq!(load(3), Err(LogosError::Operand));
+        let mut w = Window::default();
+        for src in 0..3 {
+            assert_eq!(load(src).unwrap().run(&w), None);
+        }
+        w.group = Some(3);
+        w.group_before = Some(3);
+        w.language = 3;
+        let keys: Vec<Option<u64>> = (0..3).map(|k| load(k).unwrap().run(&w)).collect();
+        assert!(keys.iter().all(Option::is_some));
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
     }
 
     #[test]
@@ -937,6 +1376,165 @@ mod tests {
         );
         let s = search(&buffer, &base, &[], false, 4);
         assert!(s.found.is_empty(), "no rule: nothing to find");
+    }
+
+    /// The rule buffer of the tests: the next word is decided by the word 3 places back.
+    fn rule_buffer() -> Vec<(Window, u32)> {
+        let mut ids = vec![0u32; MIN_POSITIONS + 20];
+        let mut x = 12345u64;
+        for i in 0..ids.len() {
+            x = mix64(x);
+            ids[i] = if i >= 3 {
+                ids[i - 3] + 100
+            } else {
+                (x % 50) as u32
+            };
+            if ids[i] > 1000 {
+                ids[i] = (x % 50) as u32;
+            }
+        }
+        (8..ids.len())
+            .map(|i| {
+                let mut w = Window {
+                    len: 8,
+                    ..Window::default()
+                };
+                for p in 0..8 {
+                    w.ids[p] = ids[i - 1 - p];
+                    w.concepts[p] = (mix64(u64::from(ids[i - 1 - p])) % 512) as u16;
+                }
+                (w, ids[i])
+            })
+            .collect()
+    }
+
+    /// A hash of what a search found: programs (as D34 words), gains, programs tried.
+    fn search_hash(s: &Search) -> u64 {
+        let mut h = mix64(s.tried as u64 ^ (s.positions as u64) << 32);
+        for f in &s.found {
+            for i in f.program.code() {
+                h = mix64(h ^ u64::from_le_bytes(i.to_word().unwrap()));
+            }
+            h = mix64(h ^ f.gain_q16 as u64);
+        }
+        h
+    }
+
+    /// Golden (A1, 2026-12-09): the search gives exactly what it gave before the cycle was
+    /// shared ([`crate::learnable`]), on the rule buffer, its control, and with a program kept.
+    #[test]
+    fn the_search_is_golden() {
+        let buffer = rule_buffer();
+        let base = [
+            verify(&words_program(&[0], 3, true, 2)).unwrap(),
+            verify(&words_program(&[0, 1], 0, true, 2)).unwrap(),
+        ];
+        let a = search(&buffer, &base, &[], false, 4);
+        let b = search(&buffer, &base, &[], true, 4);
+        let kept = [verify(&words_program(&[1, 4], 1, false, 99)).unwrap()];
+        let c = search(&buffer, &base, &kept, false, 4);
+        let got = [search_hash(&a), search_hash(&b), search_hash(&c)];
+        assert!(!a.found.is_empty() && b.found.is_empty() && !c.found.is_empty());
+        assert_eq!(got, GOLDEN_SEARCH, "{got:#x?}");
+    }
+
+    /// A buffer where the next word is decided by the word 1 back and the first digit of the
+    /// concept of the word 3 back: no enumerated candidate reads both (they read every word
+    /// with the same digits).
+    fn mixed_buffer() -> Vec<(Window, u32)> {
+        let n = MIN_POSITIONS + 2000;
+        let mut x = 4242u64;
+        let ids: Vec<u32> = (0..n + 8)
+            .map(|_| {
+                x = mix64(x);
+                (x % 200) as u32
+            })
+            .collect();
+        let concept = |id: u32| (mix64(u64::from(id) ^ 77) % 512) as u16;
+        (8..n + 8)
+            .map(|i| {
+                let mut w = Window {
+                    len: 8,
+                    ..Window::default()
+                };
+                for p in 0..8 {
+                    w.ids[p] = ids[i - 1 - p];
+                    w.concepts[p] = concept(ids[i - 1 - p]);
+                }
+                let y = 1000
+                    + (mix64(u64::from(w.ids[0]) << 8 | u64::from(w.concepts[2] & 7)) % 40) as u32;
+                (w, y)
+            })
+            .collect()
+    }
+
+    /// B1: the neighbours of a program verify, differ from it, and do not depend on anything
+    /// but the program and the ranking.
+    #[test]
+    fn neighbours_verify_and_are_fixed() {
+        let rank = [0, 1, 2, 3, 4, 5, 6, 7];
+        for c in candidates().iter().step_by(37) {
+            let p = verify(c).unwrap();
+            let n = neighbours(&p, &rank);
+            assert!(!n.is_empty() && n.len() <= 8, "{}", n.len());
+            assert!(n.iter().all(|m| m != &p));
+            assert_eq!(n, neighbours(&p, &rank));
+        }
+    }
+
+    /// B1 (and the gate of B3 in small): from a program kept that reads the right words with
+    /// the wrong digits, the mutations reach a program outside the enumeration that beats every
+    /// enumerated candidate; the control (targets moved) accepts nothing, mutants included.
+    #[test]
+    fn mutations_grow_a_program_outside_the_enumeration() {
+        let buffer = mixed_buffer();
+        let base = [verify(&words_program(&[0], 0, false, 2)).unwrap()];
+        let plain = search(&buffer, &base, &[], false, 4);
+        let best_enumerated = plain.found.iter().map(|f| f.gain_q16).max().unwrap_or(0);
+        let mut kept = vec![verify(&words_program(&[0, 2], 1, false, 70)).unwrap()];
+        let mut best = None;
+        for _ in 0..3 {
+            let s = search_with(&buffer, &base, &kept, false, 4, true);
+            assert!(
+                s.mutants > 0 && s.tried + s.copies == kept.len() + candidates().len() + s.mutants
+            );
+            if let Some(f) = s.found.iter().find(|f| f.outside) {
+                best = Some(f.clone());
+                break;
+            }
+            kept = s.found.iter().map(|f| f.program.clone()).collect();
+        }
+        let f = best.expect("a program outside the enumeration");
+        assert!(
+            f.gain_q16 > best_enumerated,
+            "{} vs {best_enumerated}",
+            f.gain_q16
+        );
+        let control = search_with(
+            &buffer,
+            &base,
+            std::slice::from_ref(&f.program),
+            true,
+            4,
+            true,
+        );
+        assert!(control.found.is_empty());
+    }
+
+    /// B3: the search of the plane of concepts leaves out the copies of the contexts of its base
+    /// (the same words and digits under another salt or rotation), and its control accepts
+    /// nothing.
+    #[test]
+    fn the_plane_of_concepts_copies_nothing() {
+        let buffer = mixed_buffer();
+        let base = [verify(&words_program(&[0], 1, true, 2)).unwrap()];
+        let s = search_concepts(&buffer, &base, &[], false, 8, true);
+        assert!(s.copies >= 1);
+        let copy = reads(base[0].code());
+        assert!(s.found.iter().all(|f| reads(f.program.code()) != copy));
+        assert!(search_concepts(&buffer, &base, &[], true, 8, true)
+            .found
+            .is_empty());
     }
 
     #[test]

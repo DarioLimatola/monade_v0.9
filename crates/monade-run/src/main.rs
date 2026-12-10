@@ -41,7 +41,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 3|2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--per-work FILE]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 3|2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--exchange yes|no|control|shuffled] [--logos-mutate yes|no] [--logos-sleep yes|no] [--concept-logos yes|no] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run compare A B
@@ -367,6 +367,10 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "levels",
                     "logos",
                     "logos-mb",
+                    "exchange",
+                    "logos-mutate",
+                    "logos-sleep",
+                    "concept-logos",
                 ],
                 0,
             )?;
@@ -861,6 +865,20 @@ fn bench_command(a: &Args) -> Result<String, CliError> {
             }
         },
         logos_bytes: number(a, "logos-mb")?.map_or(bench::LOGOS_BYTES, |mb| mb << 20),
+        logos_mutate: yes_no(a, "logos-mutate", false)?,
+        logos_sleep: yes_no(a, "logos-sleep", false)?,
+        concept_logos: yes_no(a, "concept-logos", false)?,
+        exchange: match a.flag("exchange") {
+            None | Some("no") => None,
+            Some("yes") => Some(monade_core::exchange::Control::Off),
+            Some("control") => Some(monade_core::exchange::Control::Random),
+            Some("shuffled") => Some(monade_core::exchange::Control::Shuffled),
+            Some(_) => {
+                return Err(CliError::Usage(
+                    "--exchange is yes, no, control or shuffled".into(),
+                ))
+            }
+        },
         levels: match a.flag("levels") {
             Some("1") => monade_core::mixer::Levels::One,
             Some("2") => monade_core::mixer::Levels::Two,

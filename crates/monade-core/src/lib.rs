@@ -41,6 +41,8 @@
 //! - [`concepts`]: the semantic octal address of the words: split by 8 on their signatures.
 //! - [`logos`]: the first interpreter of Logos (D34 words, verifier, 8 registers) and the search of
 //!   its programs (keys of contexts of the plane of words, chosen by MDL).
+//! - [`learnable`]: one cycle for every structure that learns: propose, evaluate on the second
+//!   half, accept by MDL (price `log2 K`, lower 95 % bound).
 //!
 //! No floating point, no `unsafe`; one dependency, `blake3`, for the generated space. Errors are values.
 
@@ -51,6 +53,8 @@ pub mod atom;
 pub mod coder;
 pub mod concepts;
 pub mod dict;
+pub mod exchange;
+pub mod learnable;
 pub mod logos;
 pub mod mind;
 pub mod mix;

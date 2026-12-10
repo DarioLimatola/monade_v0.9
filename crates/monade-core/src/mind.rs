@@ -161,6 +161,16 @@ pub struct Sleep {
     pub used_before: u64,
     /// Records in use after the sleep.
     pub used_after: u64,
+    /// Words whose concept the exchange moved (A2, [`Mind::set_exchange`]).
+    pub concepts_moved: u64,
+    /// Programs of Logos tried in the sleep (B2, [`Mind::set_logos_sleep`]; 0: no search).
+    pub logos_tried: u64,
+    /// Programs of Logos accepted in the sleep.
+    pub logos_accepted: u64,
+    /// Of them, the programs outside the enumeration (grown by mutation, B1).
+    pub logos_outside: u64,
+    /// Levels the exchange tried (its `K`).
+    pub exchange_tried: u64,
 }
 
 /// One candidate of a prediction.
@@ -272,12 +282,44 @@ pub struct Mind {
     /// `logos_keep` of the last words learned (0: none kept). Not saved.
     logos_buffer: Vec<(crate::logos::Window, u32)>,
     logos_keep: usize,
+    /// The programs kept grow by mutation in the search (B1, [`Mind::set_logos_mutate`]).
+    logos_mutate: bool,
+    /// Logos learns in the sleep (B2, [`Mind::set_logos_sleep`]): `Some(shift)`, the control
+    /// if `shift`.
+    logos_sleep: Option<bool>,
+    /// The last search of Logos.
+    logos_last: Option<crate::logos::Search>,
+    /// Logos fills the plane of concepts too (B3, [`Mind::set_concept_logos`]).
+    concept_logos: bool,
+    /// The last search of the plane of concepts.
+    logos_last_concepts: Option<crate::logos::Search>,
+    /// The exchange of the concepts in the sleep (A2; `None`: off). Not saved.
+    exchange: Option<crate::exchange::Control>,
+    /// The last words read (ids), at most `2 · exchange_keep`, for the exchange. Not saved.
+    exchange_words: Vec<u32>,
+    exchange_keep: usize,
+    /// The pressure of the mixer on the concept of every word (by id), gathered while coding.
+    pressure: crate::mix::FixedMap<u32, i32>,
+}
+
+/// The first slot of the plane of concepts for a program of Logos (B3): slots 0 … 3 are in the
+/// plane of words, 8 … 15 in the plane of concepts.
+pub const CONCEPT_SLOT0: u8 = 8;
+
+/// The order (context slot of the mixer) of a slot of Logos.
+fn slot_order(slot: u8) -> usize {
+    if slot >= CONCEPT_SLOT0 {
+        crate::mixer::SLOTS_MAX + usize::from(slot - CONCEPT_SLOT0)
+    } else {
+        crate::mixer::SLOTS + usize::from(slot)
+    }
 }
 
 /// A program of Logos in a slot of the mixer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogosSlot {
-    /// The slot of the plane of words (0 … [`crate::mixer::LOGOS_SLOTS`] − 1).
+    /// The slot of the plane of words (0 … [`crate::mixer::LOGOS_SLOTS`] − 1), or of the plane
+    /// of concepts ([`CONCEPT_SLOT0`] … `CONCEPT_SLOT0 + 7`, three levels).
     pub slot: u8,
     /// The program.
     pub program: crate::logos::Verified,
@@ -336,9 +378,16 @@ impl Words {
     /// The window as Logos reads it (0.9.13): the last 8 words, ids and concepts, the tail,
     /// the group.
     fn logos_window(&self) -> crate::logos::Window {
+        let n = self.groups.len();
         let mut w = crate::logos::Window {
             tail: self.tail,
             group: self.group,
+            group_before: if n > GROUP_WORDS {
+                self.groups[n - 1 - GROUP_WORDS]
+            } else {
+                None
+            },
+            language: self.language() as u8,
             ..crate::logos::Window::default()
         };
         let ids = self.ids.iter().rev().skip(self.lag);
@@ -605,6 +654,15 @@ impl Mind {
             logos: Vec::new(),
             logos_buffer: Vec::new(),
             logos_keep: 0,
+            logos_mutate: false,
+            logos_sleep: None,
+            logos_last: None,
+            concept_logos: false,
+            logos_last_concepts: None,
+            exchange: None,
+            exchange_words: Vec::new(),
+            exchange_keep: 0,
+            pressure: crate::mix::fixed_map(),
         }
     }
 
@@ -806,7 +864,9 @@ impl Mind {
                 crate::mixer::Levels::Three => {
                     chain.push((crate::mixer::SELECTOR, window.language()));
                     chain.extend(self.logos_keys(window));
-                    chain.extend(window.concept_keys());
+                    if !self.concept_programs() {
+                        chain.extend(window.concept_keys());
+                    }
                 }
             }
         }
@@ -841,13 +901,18 @@ impl Mind {
             return Vec::new();
         }
         let w = window.logos_window();
+        let three = self.mixer.levels() == crate::mixer::Levels::Three;
         self.logos
             .iter()
-            .filter_map(|l| {
-                let o = crate::mixer::SLOTS + usize::from(l.slot);
-                l.program.run(&w).map(|k| (o as i8, k))
-            })
+            .filter(|l| three || l.slot < CONCEPT_SLOT0)
+            .filter_map(|l| l.program.run(&w).map(|k| (slot_order(l.slot) as i8, k)))
             .collect()
+    }
+
+    /// Whether programs of Logos fill the plane of concepts (B3): then its contexts written by
+    /// hand are off.
+    fn concept_programs(&self) -> bool {
+        self.logos.iter().any(|l| l.slot >= CONCEPT_SLOT0)
     }
 
     /// The programs of Logos ([`Mind::train_logos`], [`Mind::set_logos`]).
@@ -858,11 +923,12 @@ impl Mind {
     /// Sets the programs of Logos (the author's, or a control); slots beyond
     /// [`crate::mixer::LOGOS_SLOTS`] are refused. Used with two levels and the window over words.
     pub fn set_logos(&mut self, programs: Vec<LogosSlot>) -> Result<(), MindError> {
-        if programs
-            .iter()
-            .any(|p| usize::from(p.slot) >= crate::mixer::LOGOS_SLOTS)
-        {
-            return Err(MindError("a Logos slot is beyond 3".into()));
+        let ok = |s: u8| {
+            usize::from(s) < crate::mixer::LOGOS_SLOTS
+                || (CONCEPT_SLOT0..CONCEPT_SLOT0 + crate::mixer::PLANE_SLOTS as u8).contains(&s)
+        };
+        if programs.iter().any(|p| !ok(p.slot)) {
+            return Err(MindError("a Logos slot is not 0 … 3 or 8 … 15".into()));
         }
         self.logos = programs;
         Ok(())
@@ -874,6 +940,117 @@ impl Mind {
         self.logos_keep = n;
         let extra = self.logos_buffer.len().saturating_sub(n);
         self.logos_buffer.drain(..extra);
+    }
+
+    /// The exchange of the concepts in the sleep (A2, [`crate::exchange`]): the last `keep`
+    /// words read are kept, and every [`Mind::sleep`] moves the concepts of the frequent words
+    /// one octal level at a time if the second half confirms it (MDL). `None`: off. With
+    /// concepts only ([`Mind::set_concepts`]); the addresses changed are in
+    /// [`Mind::concepts`] (not saved: encoder and decoder must agree, as for the concepts).
+    pub fn set_exchange(&mut self, mode: Option<crate::exchange::Control>, keep: usize) {
+        self.exchange = mode;
+        self.exchange_keep = if mode.is_some() { keep } else { 0 };
+        self.exchange_words.clear();
+        self.pressure.clear();
+    }
+
+    /// The pressure of the mixer on the concept of the last word, after a unit coded (A2): the
+    /// concept of the last word gives the first slot of the plane of words. Encoder and decoder
+    /// gather the same.
+    fn gather_pressure(&mut self) {
+        if self.exchange.is_none() || !self.window.concepts {
+            return;
+        }
+        if let Some(&w) = self.window.ids.iter().rev().nth(self.window.lag) {
+            let p = self.mixer.pressure(crate::mixer::ORDERS);
+            let e = self.pressure.entry(w).or_insert(0);
+            *e = e.saturating_add(p);
+        }
+    }
+
+    /// Keeps a word read for the exchange.
+    fn keep_word(&mut self, id: u32, unit: &str) {
+        if self.exchange_keep > 0 && is_word_unit(unit) {
+            if self.exchange_words.len() >= 2 * self.exchange_keep {
+                self.exchange_words.drain(..self.exchange_keep);
+            }
+            self.exchange_words.push(id);
+        }
+    }
+
+    /// The exchange of the concepts (A2): words moved and levels tried.
+    fn exchange_concepts(&mut self) -> (u64, u64) {
+        let Some(control) = self.exchange else {
+            return (0, 0);
+        };
+        let from = self.exchange_words.len().saturating_sub(self.exchange_keep);
+        let stream = &self.exchange_words[from..];
+        if self.concepts.is_empty() || stream.len() < 2 * crate::logos::MIN_POSITIONS {
+            return (0, 0);
+        }
+        let n = self.units.len();
+        let mut addr = vec![crate::concepts::NONE; n];
+        let mut movable = vec![false; n];
+        let mut donor = vec![u32::MAX; n];
+        let mut pressure = vec![0i32; n];
+        for id in 0..n as u32 {
+            let u = self.units.unit(id);
+            if !is_word_unit(u) {
+                continue;
+            }
+            addr[id as usize] = self.concepts.get(u);
+            movable[id as usize] = self.concepts.has(u);
+            if let Some(d) = self.concepts.donor(u).and_then(|d| self.units.get(d)) {
+                donor[id as usize] = d;
+            }
+        }
+        for (&w, &p) in &self.pressure {
+            if let Some(x) = pressure.get_mut(w as usize) {
+                *x = p;
+            }
+        }
+        let mut x = crate::exchange::Exchange::new(
+            stream,
+            &addr,
+            &movable,
+            &donor,
+            &pressure,
+            control,
+            self.sleeps,
+        );
+        let tried = crate::learnable::learn(&mut x) as u64;
+        let moves = x.moves().to_vec();
+        drop(x);
+        let mut lex = std::mem::take(&mut self.concepts);
+        let mut moved = 0;
+        for (w, a) in moves {
+            if lex.set(self.units.unit(w), a) {
+                moved += 1;
+            }
+        }
+        self.set_concepts(lex);
+        self.pressure.clear();
+        (moved, tried)
+    }
+
+    /// The programs of Logos kept in the slots grow by mutation at every search (B1,
+    /// [`crate::logos::search_with`]): their neighbours are tried with the candidates. Not
+    /// saved (the programs found are).
+    pub fn set_logos_mutate(&mut self, on: bool) {
+        self.logos_mutate = on;
+    }
+
+    /// Logos learns in the sleep (B2): every [`Mind::sleep`] runs [`Mind::train_logos`] (all
+    /// the slots) when the positions kept are full ([`Mind::set_logos_keep`]: they are kept
+    /// only by bulk learning, so a sleep while coding, on the encoder as on the decoder, does
+    /// not search). `Some(true)`: the control (targets moved). `None`: off. Not saved.
+    pub fn set_logos_sleep(&mut self, mode: Option<bool>) {
+        self.logos_sleep = mode;
+    }
+
+    /// The last search of Logos ([`Mind::train_logos`]), if any.
+    pub fn logos_last(&self) -> Option<&crate::logos::Search> {
+        self.logos_last.as_ref()
     }
 
     /// The positions kept for the search of Logos.
@@ -908,26 +1085,89 @@ impl Mind {
         .iter()
         .filter_map(|(p, d)| verify(&words_program(p, *d, true, 2)).ok())
         .collect();
-        let kept: Vec<crate::logos::Verified> =
-            self.logos.iter().map(|l| l.program.clone()).collect();
-        let found = crate::logos::search(&self.logos_buffer[from..], &base, &kept, shift, max);
-        let chosen: Vec<&crate::logos::Found> = found.found.iter().collect();
+        let buffer = &self.logos_buffer[from..];
+        let words = |l: &&LogosSlot| usize::from(l.slot) < crate::mixer::LOGOS_SLOTS;
+        let kept: Vec<crate::logos::Verified> = self
+            .logos
+            .iter()
+            .filter(words)
+            .map(|l| l.program.clone())
+            .collect();
+        let found = crate::logos::search_with(buffer, &base, &kept, shift, max, self.logos_mutate);
+        let mut next = self.place(&found, 0, crate::mixer::LOGOS_SLOTS as u8);
+        // The plane of concepts (B3): its programs live while their weight in the mixer is
+        // above 0; the search fills the 8 slots.
+        let concepts = self.concept_logos
+            && self.window.concepts
+            && self.mixer.levels() == crate::mixer::Levels::Three;
+        if concepts {
+            let alive: Vec<crate::logos::Verified> = self
+                .logos
+                .iter()
+                .filter(|l| l.slot >= CONCEPT_SLOT0)
+                .filter(|l| {
+                    let o = crate::mixer::SLOTS_MAX + usize::from(l.slot - CONCEPT_SLOT0);
+                    self.mixer.slot_weight(o).is_none_or(|w| w > 0)
+                })
+                .map(|l| l.program.clone())
+                .collect();
+            // Its gain is marginal over the contexts of words and the programs just chosen for
+            // the plane of words: no slot repeats them.
+            let mut base = base;
+            base.extend(found.found.iter().map(|f| f.program.clone()));
+            let c = crate::logos::search_concepts(
+                &self.logos_buffer[from..],
+                &base,
+                &alive,
+                shift,
+                crate::mixer::PLANE_SLOTS,
+                self.logos_mutate,
+            );
+            next.extend(self.place(&c, CONCEPT_SLOT0, crate::mixer::PLANE_SLOTS as u8));
+            self.logos_last_concepts = Some(c);
+        } else {
+            next.extend(
+                self.logos
+                    .iter()
+                    .filter(|l| l.slot >= CONCEPT_SLOT0)
+                    .cloned(),
+            );
+        }
+        for l in &self.logos {
+            let after = next.iter().find(|n| n.slot == l.slot).map(|n| &n.program);
+            if after != Some(&l.program) {
+                self.mixer.reset_slot(slot_order(l.slot));
+            }
+        }
+        next.sort_by_key(|l| l.slot);
+        self.logos = next;
+        self.logos_last = Some(found.clone());
+        found
+    }
+
+    /// The programs found by a search in the slots `first ..` (`n` of them): a program still
+    /// chosen keeps its slot, a new one takes a free slot.
+    fn place(&self, found: &crate::logos::Search, first: u8, n: u8) -> Vec<LogosSlot> {
+        let mine = |l: &&LogosSlot| l.slot >= first && l.slot < first + n;
         let mut next: Vec<LogosSlot> = Vec::new();
-        for f in &chosen {
-            if let Some(old) = self.logos.iter().find(|l| l.program == f.program) {
+        for f in &found.found {
+            if let Some(old) = self
+                .logos
+                .iter()
+                .filter(mine)
+                .find(|l| l.program == f.program)
+            {
                 next.push(LogosSlot {
                     gain_q16: f.gain_q16,
                     ..old.clone()
                 });
             }
         }
-        for f in &chosen {
+        for f in &found.found {
             if next.iter().any(|l| l.program == f.program) {
                 continue;
             }
-            let Some(slot) =
-                (0..crate::mixer::LOGOS_SLOTS as u8).find(|s| next.iter().all(|l| l.slot != *s))
-            else {
+            let Some(slot) = (first..first + n).find(|s| next.iter().all(|l| l.slot != *s)) else {
                 break;
             };
             next.push(LogosSlot {
@@ -936,21 +1176,19 @@ impl Mind {
                 gain_q16: f.gain_q16,
             });
         }
-        for slot in 0..crate::mixer::LOGOS_SLOTS as u8 {
-            let before = self
-                .logos
-                .iter()
-                .find(|l| l.slot == slot)
-                .map(|l| &l.program);
-            let after = next.iter().find(|l| l.slot == slot).map(|l| &l.program);
-            if before.is_some() && before != after {
-                self.mixer
-                    .reset_slot(crate::mixer::SLOTS + usize::from(slot));
-            }
-        }
-        next.sort_by_key(|l| l.slot);
-        self.logos = next;
-        found
+        next
+    }
+
+    /// The programs of the plane of concepts are searched too (B3, three levels and concepts):
+    /// they fill its 8 slots (`LogosSlot::slot` 8 … 15) in place of the contexts written by
+    /// hand, and live while their weight in the mixer is above 0. Not saved (the programs are).
+    pub fn set_concept_logos(&mut self, on: bool) {
+        self.concept_logos = on;
+    }
+
+    /// The last search of the plane of concepts ([`Mind::set_concept_logos`]), if any.
+    pub fn logos_last_concepts(&self) -> Option<&crate::logos::Search> {
+        self.logos_last_concepts.as_ref()
     }
 
     /// The levels of the neural part ([`Mind::set_levels`]).
@@ -1264,6 +1502,7 @@ impl Mind {
                 self.spelling.spell(unit, sink);
                 r.novel = 1;
             }
+            self.gather_pressure();
             self.learn(&chain, first, unit);
             return r;
         }
@@ -1330,6 +1569,7 @@ impl Mind {
                     .ok_or_else(corrupt)?,
                 None => String::from_utf8(self.spelling.unspell(dec)).map_err(|_| corrupt())?,
             };
+            self.gather_pressure();
             self.learn(&chain, first, &unit);
             return Ok(unit);
         }
@@ -1428,6 +1668,7 @@ impl Mind {
                 .observe_inherit(key, id, init, &|k, u| scars.has(k ^ unit_vector(u)));
         }
         self.remember_near();
+        self.keep_word(id, unit);
         self.history.push(id);
         if self.history.len() > MAX_ORDER {
             self.history.remove(0);
@@ -1595,6 +1836,16 @@ impl Mind {
         let scars = &mut self.scars;
         self.contexts
             .sleep(&mut |key, id| scars.mark(key ^ unit_vector(id)), &mut s);
+        (s.concepts_moved, s.exchange_tried) = self.exchange_concepts();
+        if let Some(shift) = self.logos_sleep {
+            let full = self.logos_keep > 0 && self.logos_buffer.len() >= self.logos_keep;
+            if full && self.mixer.levels() != crate::mixer::Levels::One {
+                let f = self.train_logos(shift, crate::mixer::LOGOS_SLOTS);
+                s.logos_tried = f.tried as u64;
+                s.logos_accepted = f.found.len() as u64;
+                s.logos_outside = f.found.iter().filter(|x| x.outside).count() as u64;
+            }
+        }
         self.sleeps += 1;
         s
     }
@@ -1680,7 +1931,7 @@ impl Mind {
                 for (_, key) in self.logos_keys(&self.window) {
                     obs.push((key, id, init));
                 }
-                if self.mixer.levels() == crate::mixer::Levels::Three {
+                if self.mixer.levels() == crate::mixer::Levels::Three && !self.concept_programs() {
                     for (_, key) in self.window.concept_keys() {
                         obs.push((key, id, init));
                     }
@@ -1693,6 +1944,7 @@ impl Mind {
                 }
             }
             self.remember_near();
+            self.keep_word(id, unit);
             self.history.push(id);
             if self.history.len() > MAX_ORDER {
                 self.history.remove(0);
@@ -2009,7 +2261,9 @@ impl Mind {
             "logos" => {
                 let n = rd.u32().ok_or_else(bad)?;
                 let mut programs = Vec::new();
-                for _ in 0..n.min(crate::mixer::LOGOS_SLOTS as u32 + 1) {
+                for _ in
+                    0..n.min((crate::mixer::LOGOS_SLOTS + crate::mixer::PLANE_SLOTS) as u32 + 1)
+                {
                     let head = rd.take(12).ok_or_else(bad)?;
                     let (slot, len) = (head[0], usize::from(head[1]));
                     let mut g = [0u8; 8];
@@ -2502,6 +2756,178 @@ mod tests {
         c.set_mixer(true);
         c.read(&text);
         assert!(a.contexts.occupied() > c.contexts.occupied());
+    }
+
+    /// A text of 32 words in 8 classes (A2): the next class follows the class before, the
+    /// word in its class the word before (fixed rules, some noise); and a lexicon of the true classes or, `scrambled`, with the
+    /// first digit of 16 words scrambled.
+    fn class_text(words: usize, scrambled: bool) -> (String, crate::concepts::Lexicon) {
+        const C: [&str; 8] = ["ba", "ce", "di", "fo", "gu", "la", "me", "ni"];
+        const K: [&str; 4] = ["ro", "sa", "te", "vu"];
+        let mut x = 5u64;
+        let (mut c, mut k) = (0usize, 0usize);
+        let mut text = String::new();
+        for _ in 0..words {
+            x = mix64(x);
+            c = (c * 5 + 3 + usize::from(x.is_multiple_of(4))) % 8;
+            k = (k + 1 + usize::from((x >> 8).is_multiple_of(4))) % 4;
+            text.push_str(C[c]);
+            text.push_str(K[k]);
+            text.push(' ');
+        }
+        let lex: Vec<(String, u16)> = (0..32usize)
+            .map(|w| {
+                let (c, k) = (w / 4, w % 4);
+                let a = if scrambled && k < 2 {
+                    ((c + 1 + k) % 8) as u16 | ((k + 4) as u16) << 3
+                } else {
+                    c as u16 | (k as u16) << 3
+                };
+                (format!("{}{}", C[c], K[k]), a)
+            })
+            .collect();
+        (text, crate::concepts::Lexicon::new(&lex, false))
+    }
+
+    /// The exchange of the concepts in the sleep (A2): it moves the scrambled words, the
+    /// control does not; with sleeps while coding, encoder and decoder agree.
+    #[test]
+    fn the_exchange_moves_concepts_in_the_sleep() {
+        let (text, lex) = class_text(4 * crate::logos::MIN_POSITIONS, true);
+        let keep = 2 * crate::logos::MIN_POSITIONS;
+        let on = |m: &mut Mind, c: crate::exchange::Control, lex: &crate::concepts::Lexicon| {
+            m.set_mixer(true);
+            m.set_concepts(lex.clone());
+            m.set_exchange(Some(c), keep);
+        };
+        let mut a = Mind::new();
+        on(&mut a, crate::exchange::Control::Off, &lex);
+        a.learn_bulk(&text);
+        let s = a.sleep();
+        assert!(s.concepts_moved >= 8, "{s:?}");
+        assert!(s.exchange_tried >= 1);
+        assert_ne!(a.concepts(), &lex);
+        // From the true classes, nothing moves, nor do the controls.
+        let (_, truth) = class_text(0, false);
+        for c in [
+            crate::exchange::Control::Off,
+            crate::exchange::Control::Shuffled,
+            crate::exchange::Control::Random,
+        ] {
+            let mut m = Mind::new();
+            on(&mut m, c, &truth);
+            m.learn_bulk(&text);
+            assert_eq!(m.sleep().concepts_moved, 0, "{c:?}");
+        }
+        // Coding with a sleep in the middle: the decoder follows.
+        let (one, two) = text.split_at(text.len() / 2);
+        let mut e = Mind::new();
+        on(&mut e, crate::exchange::Control::Off, &lex);
+        let (b1, _) = e.encode(one);
+        e.sleep();
+        let (b2, _) = e.encode(two);
+        let mut d = Mind::new();
+        on(&mut d, crate::exchange::Control::Off, &lex);
+        assert_eq!(d.decode(&b1).unwrap(), one);
+        d.sleep();
+        assert_eq!(d.decode(&b2).unwrap(), two);
+        assert_eq!(d.concepts(), e.concepts());
+        assert_ne!(e.concepts(), &lex);
+    }
+
+    /// Logos in the sleep (B2): the sleep searches when the positions are full, as a search
+    /// called by hand would; the control accepts nothing; a sleep while coding does not search.
+    #[test]
+    fn logos_learns_in_the_sleep() {
+        let (text, lex) = class_text(3 * crate::logos::MIN_POSITIONS, false);
+        let make = |sleep: Option<bool>| {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_levels(crate::mixer::Levels::Two);
+            m.set_concepts(lex.clone());
+            m.set_logos_keep(2 * crate::logos::MIN_POSITIONS);
+            m.set_logos_mutate(true);
+            m.set_logos_sleep(sleep);
+            m.learn_bulk(&text);
+            m
+        };
+        let mut a = make(Some(false));
+        let s = a.sleep();
+        assert!(s.logos_tried > 0 && s.logos_accepted > 0, "{s:?}");
+        let mut b = make(None);
+        assert_eq!(b.sleep().logos_tried, 0);
+        b.train_logos(false, crate::mixer::LOGOS_SLOTS);
+        assert_eq!(a.logos(), b.logos());
+        assert_eq!(a.logos_last(), b.logos_last());
+        let mut c = make(Some(true));
+        let s = c.sleep();
+        assert!(s.logos_tried > 0 && s.logos_accepted == 0, "{s:?}");
+        // Coding: nothing kept, no search.
+        let mut e = Mind::new();
+        e.set_mixer(true);
+        e.set_levels(crate::mixer::Levels::Two);
+        e.set_logos_keep(2 * crate::logos::MIN_POSITIONS);
+        e.set_logos_sleep(Some(false));
+        e.read(&text[..2000]);
+        assert_eq!(e.sleep().logos_tried, 0);
+    }
+
+    /// The plane of concepts filled by Logos (B3): programs in its slots, the contexts written
+    /// by hand off; encoder and decoder agree, the arena keeps them; the control accepts none.
+    #[test]
+    fn logos_fills_the_plane_of_concepts() {
+        let (text, lex) = class_text(3 * crate::logos::MIN_POSITIONS, false);
+        let make = || {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_levels(crate::mixer::Levels::Three);
+            m.set_concepts(lex.clone());
+            m
+        };
+        let mut a = make();
+        a.set_logos_keep(2 * crate::logos::MIN_POSITIONS);
+        a.set_concept_logos(true);
+        a.learn_bulk(&text);
+        let mut c = a.clone();
+        a.train_logos(false, crate::mixer::LOGOS_SLOTS);
+        let concept: Vec<&LogosSlot> = a.logos().iter().filter(|l| l.slot >= 8).collect();
+        assert!(!concept.is_empty(), "{:?}", a.logos_last_concepts());
+        assert!(concept.len() <= 8);
+        assert!(a.concept_programs());
+        c.train_logos(true, crate::mixer::LOGOS_SLOTS);
+        assert!(c.logos().is_empty(), "{:?}", c.logos());
+        // Coding with the programs: the contexts written by hand are off.
+        let programs = a.logos().to_vec();
+        let sample = &text[..3000];
+        let mut e = make();
+        e.set_logos(programs.clone()).unwrap();
+        let w = {
+            let mut m = make();
+            m.read(sample);
+            m.window.clone()
+        };
+        assert!(!w.concept_keys().is_empty());
+        let chain = e.chain_mixed(&[], &w);
+        let plane = |o: i8| o as usize >= crate::mixer::SLOTS_MAX && o >= 0;
+        assert!(chain
+            .iter()
+            .all(|&(o, k)| !plane(o) || e.logos_keys(&w).contains(&(o, k))));
+        let (bytes, _) = e.encode(sample);
+        let mut d = make();
+        d.set_logos(programs.clone()).unwrap();
+        assert_eq!(d.decode(&bytes).unwrap(), sample);
+        let back = Mind::from_arenas(
+            &e.to_arenas()
+                .into_iter()
+                .map(|(n, b)| (n.to_string(), b))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(back.logos(), &programs[..]);
+        // A slot of the plane of words beyond 3, or of concepts beyond 15, is refused.
+        let mut bad = programs[0].clone();
+        bad.slot = 16;
+        assert!(make().set_logos(vec![bad]).is_err());
     }
 
     /// The concepts of the groups (plan P1, round 6): encoder and decoder agree, bulk learning
