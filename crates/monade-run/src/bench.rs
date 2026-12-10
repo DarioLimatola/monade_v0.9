@@ -316,6 +316,9 @@ pub struct Settings {
     /// After training, the programs of Logos that entered late see the training they missed
     /// ([`monade_core::mind::Mind::consolidate`]: an epoch for their contexts only).
     pub consolidate: bool,
+    /// Logos searches only until this much training text is read (bytes); then the programs
+    /// stay and the mixer learns them (a measure of the change of programs late in training).
+    pub logos_until: Option<u64>,
 }
 
 /// The words kept for the exchange of the concepts (the last ones read in training).
@@ -1002,6 +1005,10 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.tune_mixer(&text[..end]);
         }
         let r = mind.learn_bulk(&text);
+        let logos_open = s.logos_until.is_none_or(|u| read_bytes < u);
+        if !logos_open && s.logos_sleep {
+            mind.set_logos_sleep(None);
+        }
         if logos_learns && !s.logos_sleep && logos_search.is_none() && read_bytes >= s.logos_bytes {
             eprintln!(
                 "bench: Logos search on {} positions",
@@ -1053,7 +1060,7 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                         logos_search = Some((found, read_bytes, 0));
                     }
                 }
-                if logos_learns && !s.logos_sleep && logos_search.is_some() {
+                if logos_learns && !s.logos_sleep && logos_search.is_some() && logos_open {
                     let t = Instant::now();
                     let found = mind
                         .train_logos(s.logos == Logos::Control, monade_core::mixer::LOGOS_SLOTS);
@@ -1350,6 +1357,13 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 found.positions,
                 found.found.len()
             );
+            if let Some(u) = s.logos_until {
+                let _ = writeln!(
+                    out,
+                    "logos       programs fixed after {} MB of training (no search after it)",
+                    u >> 20
+                );
+            }
             if s.logos_mutate {
                 let _ = writeln!(
                     out,
@@ -1626,6 +1640,7 @@ mod tests {
             logos_sleep: false,
             concept_logos: false,
             consolidate: false,
+            logos_until: None,
             save: None,
             census: false,
         };
@@ -1697,6 +1712,7 @@ mod tests {
             logos_sleep: false,
             concept_logos: false,
             consolidate: false,
+            logos_until: None,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1785,6 +1801,7 @@ mod tests {
             logos_sleep: false,
             concept_logos: false,
             consolidate: false,
+            logos_until: None,
             save: None,
             census: false,
         };
@@ -1881,6 +1898,7 @@ mod tests {
             logos_sleep: false,
             concept_logos: false,
             consolidate: false,
+            logos_until: None,
             save: None,
             census: false,
         };
