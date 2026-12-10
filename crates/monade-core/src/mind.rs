@@ -295,6 +295,12 @@ pub struct Mind {
     logos_last_concepts: Option<crate::logos::Search>,
     /// The mixer of the saved mind was of an older version and started again (on load).
     mixer_restarted: bool,
+    /// The cost of a change of program is measured (`Mind::set_logos_warm`). Not saved.
+    logos_warm: bool,
+    /// A slot that changes program keeps its weights (`Mind::set_logos_weights`). Not saved.
+    logos_weights: bool,
+    /// Programs of the plane of concepts dropped for their weight (at most 0), since made.
+    logos_died: u64,
     /// Units learned since the mind was made (training: [`Mind::learn_bulk`], reading). Not saved.
     units_read: u64,
     /// For every slot of Logos (0 … 15), `units_read` when its program entered. Not saved.
@@ -676,6 +682,9 @@ impl Mind {
             concept_logos: false,
             logos_last_concepts: None,
             mixer_restarted: false,
+            logos_warm: false,
+            logos_weights: false,
+            logos_died: 0,
             units_read: 0,
             logos_born: [0; 16],
             exchange: None,
@@ -973,6 +982,27 @@ impl Mind {
         }
     }
 
+    /// The cost of a change of program in a slot is measured, not set by hysteresis (Logos):
+    /// the last `2 · keep` positions are kept, and in every search the base and the programs
+    /// in the slots first read the `keep` before those searched, as they have in the mind; a
+    /// new program starts cold ([`crate::logos::search_with`]). Not saved.
+    pub fn set_logos_warm(&mut self, on: bool) {
+        self.logos_warm = on;
+    }
+
+    /// A slot of Logos that changes program keeps its weights and maps in the mixer instead of
+    /// starting again; a slot that never learned starts from the mean weights of its plane.
+    /// Not saved.
+    pub fn set_logos_weights(&mut self, on: bool) {
+        self.logos_weights = on;
+    }
+
+    /// Programs of the plane of concepts dropped because their weight in the mixer fell to 0
+    /// or below, since the mind was made.
+    pub fn logos_died(&self) -> u64 {
+        self.logos_died
+    }
+
     /// Units learned since the mind was made (not saved).
     pub fn units_read(&self) -> u64 {
         self.units_read
@@ -1213,7 +1243,13 @@ impl Mind {
             .filter(words)
             .map(|l| l.program.clone())
             .collect();
-        let found = crate::logos::search_with(buffer, &base, &kept, shift, max, self.logos_mutate);
+        let warm: &[(crate::logos::Window, u32)] = if self.logos_warm {
+            &self.logos_buffer[from.saturating_sub(self.logos_keep)..from]
+        } else {
+            &[]
+        };
+        let found =
+            crate::logos::search_with(buffer, warm, &base, &kept, shift, max, self.logos_mutate);
         let mut next = self.place(&found, 0, crate::mixer::LOGOS_SLOTS as u8);
         // The plane of concepts (B3): its programs live while their weight in the mixer is
         // above 0; the search fills the 8 slots.
@@ -1231,12 +1267,19 @@ impl Mind {
                 })
                 .map(|l| l.program.clone())
                 .collect();
+            self.logos_died += (self
+                .logos
+                .iter()
+                .filter(|l| l.slot >= CONCEPT_SLOT0)
+                .count()
+                - alive.len()) as u64;
             // Its gain is marginal over the contexts of words and the programs just chosen for
             // the plane of words: no slot repeats them.
             let mut base = base;
             base.extend(found.found.iter().map(|f| f.program.clone()));
             let c = crate::logos::search_concepts(
                 &self.logos_buffer[from..],
+                warm,
                 &base,
                 &alive,
                 shift,
@@ -1253,10 +1296,29 @@ impl Mind {
                     .cloned(),
             );
         }
-        for l in &self.logos {
-            let after = next.iter().find(|n| n.slot == l.slot).map(|n| &n.program);
-            if after != Some(&l.program) {
-                self.mixer.reset_slot(slot_order(l.slot));
+        if self.logos_weights {
+            // A slot that changes program keeps what its mixer learned; a slot that never
+            // learned, or whose weight fell to 0 or below (its program dropped), starts as the
+            // other slots of its plane.
+            for n in &next {
+                let o = slot_order(n.slot);
+                if self.mixer.slot_weight(o).is_none_or(|w| w <= 0) {
+                    let concept = n.slot >= CONCEPT_SLOT0;
+                    let mates: Vec<usize> = next
+                        .iter()
+                        .filter(|m| (m.slot >= CONCEPT_SLOT0) == concept && m.slot != n.slot)
+                        .map(|m| slot_order(m.slot))
+                        .filter(|&m| self.mixer.slot_weight(m).is_some_and(|w| w > 0))
+                        .collect();
+                    self.mixer.adopt_slot(o, &mates);
+                }
+            }
+        } else {
+            for l in &self.logos {
+                let after = next.iter().find(|n| n.slot == l.slot).map(|n| &n.program);
+                if after != Some(&l.program) {
+                    self.mixer.reset_slot(slot_order(l.slot));
+                }
             }
         }
         self.mark_born(&next);
@@ -2060,8 +2122,16 @@ impl Mind {
                     }
                 }
                 if self.logos_keep > 0 && is_word_unit(unit) {
-                    if self.logos_buffer.len() >= 2 * self.logos_keep {
-                        self.logos_buffer.drain(..self.logos_keep);
+                    let k = self.logos_keep;
+                    if self.logos_warm {
+                        // Always the last 2 · keep: the search reads the last keep, the
+                        // programs kept warm up on the keep before (in steps of keep / 8).
+                        if self.logos_buffer.len() >= 2 * k + k / 8 {
+                            let extra = self.logos_buffer.len() - 2 * k;
+                            self.logos_buffer.drain(..extra);
+                        }
+                    } else if self.logos_buffer.len() >= 2 * k {
+                        self.logos_buffer.drain(..k);
                     }
                     self.logos_buffer.push((self.window.logos_window(), id));
                 }
@@ -3162,6 +3232,50 @@ mod tests {
         let mut bad = programs[0].clone();
         bad.slot = 16;
         assert!(make().set_logos(vec![bad]).is_err());
+    }
+
+    /// The cost of a change measured (Logos, `set_logos_warm`): the last 2 · keep positions
+    /// stay; the search still finds programs (here the warm contexts of words leave nothing to
+    /// the plane of concepts on this small language), the control none, and a second
+    /// search on the same positions changes nothing (the programs kept read the positions
+    /// before, warm). With the weights kept, encoder and decoder still agree.
+    #[test]
+    fn the_cost_of_a_change_is_measured() {
+        let (text, lex) = class_text(3 * crate::logos::MIN_POSITIONS, false);
+        let k = crate::logos::MIN_POSITIONS;
+        let make = || {
+            let mut m = Mind::new();
+            m.set_mixer(true);
+            m.set_levels(crate::mixer::Levels::Three);
+            m.set_concepts(lex.clone());
+            m.set_logos_keep(k);
+            m.set_concept_logos(true);
+            m.set_logos_warm(true);
+            m.set_logos_weights(true);
+            m
+        };
+        let mut a = make();
+        a.learn_bulk(&text);
+        let n = a.logos_buffer.len();
+        assert!(n >= 2 * k && n <= 2 * k + k / 8, "{n}");
+        let mut c = a.clone();
+        a.train_logos(false, crate::mixer::LOGOS_SLOTS);
+        assert!(a.logos().iter().any(|l| l.slot < 8), "{:?}", a.logos_last());
+        let first = a.logos().to_vec();
+        a.train_logos(false, crate::mixer::LOGOS_SLOTS);
+        let same = |x: &[LogosSlot]| -> Vec<(u8, crate::logos::Verified)> {
+            x.iter().map(|l| (l.slot, l.program.clone())).collect()
+        };
+        assert_eq!(same(a.logos()), same(&first));
+        c.train_logos(true, crate::mixer::LOGOS_SLOTS);
+        assert!(c.logos().is_empty(), "{:?}", c.logos());
+        let sample = &text[..3000];
+        let mut e = make();
+        e.set_logos(first.clone()).unwrap();
+        let (bytes, _) = e.encode(sample);
+        let mut d = make();
+        d.set_logos(first).unwrap();
+        assert_eq!(d.decode(&bytes).unwrap(), sample);
     }
 
     /// The concepts of the groups (plan P1, round 6): encoder and decoder agree, bulk learning

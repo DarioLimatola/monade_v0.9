@@ -748,6 +748,49 @@ impl Mixer {
         }
     }
 
+    /// A context slot that never learned takes, as its starting weights, the mean of the
+    /// weights of the slots `from` in every weight set (a new program of Logos in an empty
+    /// slot: it starts as its plane trusts its contexts, not from the first weight). Its maps
+    /// are left as they are.
+    pub(crate) fn adopt_slot(&mut self, o: usize, from: &[usize]) {
+        let lv = self.levels;
+        let from: Vec<usize> = from
+            .iter()
+            .copied()
+            .filter(|&f| f < lv.slots() && f != o)
+            .map(|f| lv.input(f))
+            .collect();
+        if o >= lv.slots() || from.is_empty() {
+            return;
+        }
+        let i = lv.input(o);
+        let k = from.len() as i64;
+        for ws in [
+            &mut self.w1,
+            &mut self.w2,
+            &mut self.wf,
+            &mut self.w3,
+            &mut self.w4,
+            &mut self.wf2,
+        ] {
+            let n = ws.n;
+            for set in 0..ws.w.len() / n.max(1) {
+                for j in 0..2 {
+                    let sum: i64 = from
+                        .iter()
+                        .map(|&f| i64::from(ws.w[set * n + 2 * f + j]))
+                        .sum();
+                    ws.w[set * n + 2 * i + j] = (sum / k) as i32;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clone_weights(&self) -> Vec<Vec<i32>> {
+        self.weights().iter().map(|w| w.w.clone()).collect()
+    }
+
     /// The pressure of the error on context slot `o` in the last unit coded (A2): the sum over
     /// its decisions of the error of the first mixer times the input of the slot (its map),
     /// the direction its weight was pushed. Integers; 0 if the slot gave no input.
@@ -1284,6 +1327,32 @@ mod tests {
         // Monotonic both ways.
         assert!((-2047..2047).all(|d| squash(d) <= squash(d + 1)));
         assert!((1..4095).all(|p| stretch(p) <= stretch(p + 1)));
+    }
+
+    /// A slot that never learned takes the mean weights of the slots given; the others keep
+    /// theirs; a slot out of range, or no slot to learn from, changes nothing.
+    #[test]
+    fn a_new_slot_adopts_the_weights_of_its_plane() {
+        let mut m = Mixer::with_levels(Levels::Three);
+        let (a, b, o) = (SLOTS_MAX, SLOTS_MAX + 1, SLOTS_MAX + 2);
+        let (ia, ib, io) = (m.levels.input(a), m.levels.input(b), m.levels.input(o));
+        let n = m.w1.n;
+        for set in 0..m.w1.w.len() / n {
+            m.w1.w[set * n + 2 * ia] = 1000;
+            m.w1.w[set * n + 2 * ib] = 3000;
+            m.w1.w[set * n + 2 * ia + 1] = -10;
+            m.w1.w[set * n + 2 * ib + 1] = 30;
+        }
+        assert_eq!(m.slot_weight(o), None);
+        let before = m.clone_weights();
+        m.adopt_slot(o, &[]);
+        m.adopt_slot(SLOTS3 + 5, &[a, b]);
+        assert_eq!(m.clone_weights(), before);
+        m.adopt_slot(o, &[a, b, o]);
+        assert_eq!(m.w1.w[2 * io], 2000);
+        assert_eq!(m.w1.w[2 * io + 1], 10);
+        assert_eq!(m.w1.w[2 * ia], 1000);
+        assert_eq!(m.w2.w[2 * io], W0);
     }
 
     #[test]

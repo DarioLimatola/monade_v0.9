@@ -319,6 +319,11 @@ pub struct Settings {
     /// Logos searches only until this much training text is read (bytes); then the programs
     /// stay and the mixer learns them (a measure of the change of programs late in training).
     pub logos_until: Option<u64>,
+    /// The cost of a change of program is measured: the programs kept warm up on the
+    /// positions before those searched, a new one starts cold ([`monade_core::mind::Mind::set_logos_warm`]).
+    pub logos_warm: bool,
+    /// A slot that changes program keeps its weights in the mixer ([`monade_core::mind::Mind::set_logos_weights`]).
+    pub logos_weights: bool,
 }
 
 /// The words kept for the exchange of the concepts (the last ones read in training).
@@ -927,6 +932,8 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
             mind.set_logos_keep(LOGOS_POSITIONS);
             mind.set_logos_mutate(s.logos_mutate);
             mind.set_concept_logos(s.concept_logos);
+            mind.set_logos_warm(s.logos_warm);
+            mind.set_logos_weights(s.logos_weights);
             if s.logos_sleep {
                 mind.set_logos_sleep(Some(s.logos == Logos::Control));
             }
@@ -1357,6 +1364,22 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 found.positions,
                 found.found.len()
             );
+            if s.logos_warm || s.logos_weights {
+                let _ = writeln!(
+                    out,
+                    "logos       change of program: {} · {}",
+                    if s.logos_warm {
+                        "its cost measured (the programs kept read the positions before, warm; a new one starts cold)"
+                    } else {
+                        "hysteresis 1/8"
+                    },
+                    if s.logos_weights {
+                        "the slot keeps its weights in the mixer (an empty one takes the mean of its plane)"
+                    } else {
+                        "the slot starts again in the mixer"
+                    }
+                );
+            }
             if let Some(u) = s.logos_until {
                 let _ = writeln!(
                     out,
@@ -1372,12 +1395,15 @@ pub fn run(dir: &Path, s: &Settings) -> std::io::Result<String> {
                 );
             }
             if let Some(c) = mind.logos_last_concepts() {
+                let full = mind.logos().iter().filter(|l| l.slot >= 8).count();
                 let _ = writeln!(
                     out,
-                    "logos       plane of concepts (B3, slots 8 … 15, contexts written by hand off): the last search tried {} programs ({} mutants) · {} accepted · a program outside the enumeration beat the enumerated in {concept_outside} of {logos_searches} searches",
+                    "logos       plane of concepts (B3, slots 8 … 15, contexts written by hand off): the last search tried {} programs ({} mutants) · {} accepted · a program outside the enumeration beat the enumerated in {concept_outside} of {logos_searches} searches · {} slots empty · {} programs dropped for their weight in all",
                     c.tried,
                     c.mutants,
-                    c.found.len()
+                    c.found.len(),
+                    8 - full.min(8),
+                    mind.logos_died()
                 );
             }
             if let Some((at, observed, ms)) = consolidated {
@@ -1641,6 +1667,8 @@ mod tests {
             concept_logos: false,
             consolidate: false,
             logos_until: None,
+            logos_warm: false,
+            logos_weights: false,
             save: None,
             census: false,
         };
@@ -1713,6 +1741,8 @@ mod tests {
             concept_logos: false,
             consolidate: false,
             logos_until: None,
+            logos_warm: false,
+            logos_weights: false,
             save: Some(saved.clone()),
             census: true,
         };
@@ -1802,6 +1832,8 @@ mod tests {
             concept_logos: false,
             consolidate: false,
             logos_until: None,
+            logos_warm: false,
+            logos_weights: false,
             save: None,
             census: false,
         };
@@ -1899,6 +1931,8 @@ mod tests {
             concept_logos: false,
             consolidate: false,
             logos_until: None,
+            logos_warm: false,
+            logos_weights: false,
             save: None,
             census: false,
         };

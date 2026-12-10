@@ -41,7 +41,7 @@ USAGE
   monade-run stats   [--mind M]
   monade-run learn   [--corpus C] [--mind M] [--memory GB] [--limit MB] [--exclude FILE]
   monade-run specchio [--port P] [--open no] [--runs R] [--mind M]
-  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 3|2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--exchange yes|no|control|shuffled] [--logos-mutate yes|no] [--logos-sleep yes|no] [--concept-logos yes|no] [--consolidate yes|no] [--logos-until MB] [--per-work FILE]
+  monade-run bench   [--corpus C] [--sleep-every K] [--limit MB] [--save M] [--unseal yes] [--near D] [--memory GB | --memory-mb MB] [--held MB] [--mixer on|off] [--words yes|no|control] [--concepts yes|exact|no|control] [--concept-words K] [--concept-mb MB] [--concept-reorganize yes|no] [--groups yes|no] [--tune-mixer KB] [--census yes] [--redundant keep|skip] [--levels 3|2|1] [--logos yes|no|control|ordinary] [--logos-mb MB] [--exchange yes|no|control|shuffled] [--logos-mutate yes|no] [--logos-sleep yes|no] [--concept-logos yes|no] [--consolidate yes|no] [--logos-until MB] [--logos-warm yes|no] [--logos-weights yes|no] [--per-work FILE]
   monade-run bench   [--corpus C] --mind M [--unseal yes] [--near D] [--memory GB] [--held MB] [--mixer on|off]
   monade-run bench   [--corpus C] --write-held FILE
   monade-run compare A B
@@ -373,6 +373,8 @@ pub(crate) fn run(args: &[String], now: &str) -> Result<String, CliError> {
                     "concept-logos",
                     "consolidate",
                     "logos-until",
+                    "logos-warm",
+                    "logos-weights",
                 ],
                 0,
             )?;
@@ -882,6 +884,8 @@ fn bench_settings(
         concept_logos: yes_no(a, "concept-logos", false)?,
         consolidate: yes_no(a, "consolidate", false)?,
         logos_until: number(a, "logos-until")?.map(|mb| mb << 20),
+        logos_warm: yes_no(a, "logos-warm", false)?,
+        logos_weights: yes_no(a, "logos-weights", false)?,
         exchange: match a.flag("exchange") {
             None | Some("no") => None,
             Some("yes") => Some(monade_core::exchange::Control::Off),

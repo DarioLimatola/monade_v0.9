@@ -678,6 +678,7 @@ pub fn concept_candidates() -> Vec<Vec<Instr>> {
 /// context of the base and no identity of a word, the programs kept favoured (hysteresis).
 pub fn search_concepts(
     buffer: &[(Window, u32)],
+    warm: &[(Window, u32)],
     base: &[Verified],
     kept: &[Verified],
     shift: bool,
@@ -686,6 +687,7 @@ pub fn search_concepts(
 ) -> Search {
     search_in(
         buffer,
+        warm,
         base,
         kept,
         shift,
@@ -739,7 +741,7 @@ pub fn search(
     shift: bool,
     max: usize,
 ) -> Search {
-    search_with(buffer, base, kept, shift, max, false)
+    search_with(buffer, &[], base, kept, shift, max, false)
 }
 
 /// [`search`], and with `mutate` the programs kept grow (B1, Logos evolutive): every one
@@ -748,14 +750,16 @@ pub fn search(
 /// the window that predict best where the base predicts worst (the residual).
 pub fn search_with(
     buffer: &[(Window, u32)],
+    warm: &[(Window, u32)],
     base: &[Verified],
     kept: &[Verified],
     shift: bool,
     max: usize,
     mutate: bool,
 ) -> Search {
-    search_family(
+    search_in(
         buffer,
+        warm,
         base,
         kept,
         shift,
@@ -763,6 +767,8 @@ pub fn search_with(
         mutate,
         &candidates(),
         word_positions,
+        mutate,
+        false,
     )
 }
 
@@ -802,20 +808,38 @@ pub fn search_family(
     key: fn(&[Instr]) -> Vec<u8>,
 ) -> Search {
     search_in(
-        buffer, base, kept, shift, max, mutate, family, key, mutate, false,
+        buffer,
+        &[],
+        base,
+        kept,
+        shift,
+        max,
+        mutate,
+        family,
+        key,
+        mutate,
+        false,
     )
 }
 
 /// A program kept in its slot stays unless a new one gains more by this fraction (1/8):
-/// a slot that changes program starts again, so it changes only for a clear gain.
+/// a slot that changes program starts again, so it changes only for a clear gain. Without
+/// positions to warm up on only: with them the cost of a change is measured (`warm`).
 const STAY_SHIFT: u32 = 3;
 
 /// The search itself; `evolve`: the candidates that read exactly what a context of the base
 /// reads (a copy under another salt or rotation) are left out, and the programs kept stay
 /// unless beaten by [`STAY_SHIFT`] (hysteresis).
+///
+/// `warm`: the positions read just before `buffer` (the cost of a change, learned). The base
+/// and the programs kept learn on them first, as in the mind, where they have read all that
+/// came before; a new program starts from nothing, as its slot would. So a new program takes
+/// a slot only if it gains more, starting cold, than the program in it gains, warm: the bits
+/// a change costs are measured, not set by a threshold. Empty: as before (with hysteresis).
 #[allow(clippy::too_many_arguments)]
 fn search_in(
     buffer: &[(Window, u32)],
+    warm: &[(Window, u32)],
     base: &[Verified],
     kept: &[Verified],
     shift: bool,
@@ -847,6 +871,9 @@ fn search_in(
     (0..n).for_each(|i| {
         distinct.insert(target(i), ());
     });
+    for (_, y) in warm {
+        distinct.insert(*y, ());
+    }
     let u = distinct.len() as u64 + 1;
     let mut uni = crate::mix::fixed_map::<u32, u64>();
     let mut models: Vec<Counts> = base.iter().map(|_| Counts::default()).collect();
@@ -856,10 +883,18 @@ fn search_in(
     // contexts of words, so a candidate cannot gain only by smoothing a base that trusts sparse
     // contexts too much (the control of 2026-12-08 failed for that reason).
     let mut lam0 = LAMBDA_HALF;
-    for (i, (w, _)) in buffer.iter().enumerate() {
-        let y = target(i);
+    let mut back_warm = Vec::with_capacity(warm.len());
+    let seen = warm.len();
+    let steps = warm.iter().map(|(w, y)| (w, *y, true)).chain(
+        buffer
+            .iter()
+            .enumerate()
+            .map(|(i, (w, _))| (w, target(i), false)),
+    );
+    for (t, (w, y, warming)) in steps.enumerate() {
+        let i = t.wrapping_sub(seen);
         let c = uni.get(&y).copied().unwrap_or(0);
-        let p_uni = ((2 * c + 1) << 32) / (2 * i as u64 + u);
+        let p_uni = ((2 * c + 1) << 32) / (2 * t as u64 + u);
         let mut p_chain = p_uni;
         let keys: Vec<Option<u64>> = base.iter().map(|b| b.run(w)).collect();
         for (m, &key) in models.iter().zip(&keys) {
@@ -867,8 +902,13 @@ fn search_in(
         }
         let p = mix2(p_uni, p_chain, lam0);
         lam0 = adapt(lam0, p_uni, p_chain, p);
-        back.push(p);
-        base_cost.push(crate::mix::cost_q16(p, 1 << 32) as i64);
+        if warming {
+            back_warm.push(p);
+        } else {
+            debug_assert_eq!(i, back.len());
+            back.push(p);
+            base_cost.push(crate::mix::cost_q16(p, 1 << 32) as i64);
+        }
         *uni.entry(y).or_insert(0) += 1;
         for (m, key) in models.iter_mut().zip(keys) {
             m.add(key, y);
@@ -912,6 +952,8 @@ fn search_in(
         enumerated.iter().map(|c| unsalt(c)).collect();
     let mut l = Programs {
         buffer,
+        warm,
+        back_warm,
         shift,
         back,
         base_cost,
@@ -1109,6 +1151,9 @@ fn mutate(code: &[Instr], kind: u64, r: u64, rank: &[u8; 8]) -> Option<Vec<Instr
 /// of the base (`back`, its cost at every position).
 struct Programs<'a> {
     buffer: &'a [(Window, u32)],
+    /// The positions before the buffer, and the code of the base on them (see [`search_in`]).
+    warm: &'a [(Window, u32)],
+    back_warm: Vec<u64>,
     shift: bool,
     back: Vec<u64>,
     base_cost: Vec<i64>,
@@ -1148,6 +1193,15 @@ impl crate::learnable::Learnable for Programs<'_> {
         // The program joins the base in an adaptive mixture that starts almost without it:
         // it gains only where its context predicts better than the base.
         let mut lam = LAMBDA_START;
+        // A program kept has read what came before, as in its slot (its counts and its weight).
+        if self.kept.contains(prog) {
+            for ((w, y), &b) in self.warm.iter().zip(&self.back_warm) {
+                let key = prog.run(w);
+                let pc = m.p(key, *y, b);
+                lam = adapt(lam, b, pc, mix2(b, pc, lam));
+                m.add(key, *y);
+            }
+        }
         for (i, (w, _)) in self.buffer.iter().enumerate() {
             let y = self.target(i);
             let key = prog.run(w);
@@ -1162,7 +1216,7 @@ impl crate::learnable::Learnable for Programs<'_> {
 
     /// At most `max` programs, different by the key of the family (the word positions).
     fn apply(&mut self, mut accepted: Vec<(Verified, i64)>) {
-        if !self.kept.is_empty() {
+        if !self.kept.is_empty() && self.warm.is_empty() {
             let kept = &self.kept;
             // A stable sort: ties keep the order of the cycle.
             accepted.sort_by_key(|(p, g)| {
@@ -1511,7 +1565,7 @@ mod tests {
         let mut kept = vec![verify(&words_program(&[0, 2], 1, false, 70)).unwrap()];
         let mut best = None;
         for _ in 0..3 {
-            let s = search_with(&buffer, &base, &kept, false, 4, true);
+            let s = search_with(&buffer, &[], &base, &kept, false, 4, true);
             assert!(
                 s.mutants > 0 && s.tried + s.copies == kept.len() + candidates().len() + s.mutants
             );
@@ -1529,6 +1583,7 @@ mod tests {
         );
         let control = search_with(
             &buffer,
+            &[],
             &base,
             std::slice::from_ref(&f.program),
             true,
@@ -1545,7 +1600,7 @@ mod tests {
     fn the_plane_of_concepts_copies_nothing() {
         let buffer = mixed_buffer();
         let base = [verify(&words_program(&[0], 1, true, 2)).unwrap()];
-        let s = search_concepts(&buffer, &base, &[], false, 8, true);
+        let s = search_concepts(&buffer, &[], &base, &[], false, 8, true);
         assert!(s.copies >= 1);
         let copy = reads(base[0].code());
         assert!(s.found.iter().all(|f| reads(f.program.code()) != copy));
@@ -1556,7 +1611,7 @@ mod tests {
                 .any(|i| i.op == LogosOp::Load as u8 && i.mode < 2 && i.d[4] == 0)
         };
         assert!(!s.found.iter().any(identity));
-        assert!(search_concepts(&buffer, &base, &[], true, 8, true)
+        assert!(search_concepts(&buffer, &[], &base, &[], true, 8, true)
             .found
             .is_empty());
     }
